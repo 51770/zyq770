@@ -39,7 +39,7 @@
 
 // ------------------------------------------------------------ 常量
 static const wchar_t* kAppTitle = L"三角洲游戏助手";
-static const wchar_t* kVersion = L"v1.6";
+static const wchar_t* kVersion = L"v1.7";
 static const wchar_t* kAuthor = L"770";
 static const wchar_t* kDouyinId = L"1241222599";
 static const wchar_t* kDouyinUrl = L"https://www.douyin.com/user/MS4wLjABAAAAEDi9UFfOvhsPU7XgomAaxQYg3lCVqck1HQxJwzvCVQA";
@@ -138,6 +138,8 @@ static ULONGLONG g_altTapUpAt = 0;
 static LONG g_altCount = 0;
 static bool g_altGameRunning = false;
 static bool g_altSendFailLogged = false;
+static ULONGLONG g_altWaitSince = 0;   // 到期后因键盘不空闲 / 三角洲不在前台而等待的起点（0=没在等）
+static ULONGLONG g_altIdleSince = 0;   // 最后一次看到“有其他键按着”的时刻（用于 30ms 空闲冷却）
 
 static int S(int v) { return MulDiv(v, g_dpi, 96); }
 
@@ -1169,6 +1171,39 @@ static void ApplyEnabled(bool v) {
 }
 
 // ------------------------------------------------------------ Alt 防卡（合并自 DeltaAltGuard）
+// 除 Alt 与鼠标键外，是否还有键按着：有就等它们松开再补发，避免补发时和按着的键（如 F）变成组合键。
+static bool AnyOtherKeyDown() {
+    for (int vk = 0x08; vk <= 0xFE; vk++) {
+        if (vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU) continue;
+        if (vk >= VK_LBUTTON && vk <= VK_XBUTTON2) continue;
+        if (GetAsyncKeyState(vk) & 0x8000) return true;
+    }
+    return false;
+}
+
+// 当前前台窗口是不是三角洲（进程名在监控名单里）
+static bool ForegroundIsGame() {
+    HWND fg = GetForegroundWindow();
+    if (!fg) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(fg, &pid);
+    if (!pid) return false;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return false;
+    wchar_t path[MAX_PATH * 2];
+    DWORD sz = MAX_PATH * 2;
+    bool ok = QueryFullProcessImageNameW(h, 0, path, &sz) != 0;
+    CloseHandle(h);
+    if (!ok) return false;
+    std::wstring fn = LowerW(FileNameOf(std::wstring(path, sz)));
+    std::vector<std::wstring> names = SplitNames(g_cfg.processes);
+    if (names.empty()) names = SplitNames(kDefaultProcess);
+    for (auto& n : names) {
+        if (LowerW(FileNameOf(n)) == fn) return true;
+    }
+    return false;
+}
+
 static bool SendAltEvent(bool down) {
     INPUT in;
     ZeroMemory(&in, sizeof(in));
@@ -1185,6 +1220,8 @@ static LRESULT CALLBACK AltHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
             g_altDown = false;
             g_altComboUsed = false;
             g_altPendingAt = 0;
+            g_altWaitSince = 0;
+            g_altIdleSince = 0;
         } else {
             KBDLLHOOKSTRUCT* k = (KBDLLHOOKSTRUCT*)lParam;
             bool isDown = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
@@ -1194,11 +1231,15 @@ static LRESULT CALLBACK AltHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
                 if (isDown) {
                     g_altDown = true;
                     g_altPendingAt = 0;
+                    g_altWaitSince = 0;
+                    g_altIdleSince = 0;
                 } else if (isUp && g_altDown) {
                     g_altDown = false;
                     if (g_altComboUsed) {
                         g_altComboUsed = false;
                         g_altPendingAt = GetTickCount64() + (ULONGLONG)g_cfg.alt_delay_ms;
+                        g_altWaitSince = 0;
+                        g_altIdleSince = 0;
                     }
                 }
             } else {
@@ -1273,37 +1314,63 @@ static void ApplyAltEnabled(bool v) {
     g_altPendingAt = 0;
     g_altDown = false;
     g_altComboUsed = false;
+    g_altWaitSince = 0;
+    g_altIdleSince = 0;
     if (!v && g_altTapUpAt) { g_altTapUpAt = 0; SendAltEvent(false); }
     SaveConfig();
     if (g_hChkAlt) SendMessageW(g_hChkAlt, BM_SETCHECK, v ? BST_CHECKED : BST_UNCHECKED, 0);
     Log(v ? L"已启用 Alt 防卡。" : L"已停用 Alt 防卡。");
 }
 
-// 由 10ms 定时器驱动：到点就补发 Alt 松开（mode=2 时补一次完整 Alt 按下+松开）
+// 由 10ms 定时器驱动：到点补发 Alt 松开（mode=2 时补一次完整 Alt 按下+松开）。
+// 补发前要满足：Alt 没被按着、没有其它键按着（连续 30ms 空闲）、三角洲在前台；
+// 不满足就等，最多等 5 秒，超时放弃本次（下次松开 Alt 会重新触发）。
 static void AltTick() {
     ULONGLONG now = GetTickCount64();
     if (g_altPendingAt && now >= g_altPendingAt) {
-        g_altPendingAt = 0;
-        if (g_cfg.alt_enabled && g_altGameRunning && !g_altDown &&
-            (GetAsyncKeyState(VK_MENU) & 0x8000) == 0) {
-            bool ok;
-            if (g_cfg.alt_mode == 2) {
-                ok = SendAltEvent(true);
-                g_altTapUpAt = now + 30;
-            } else {
-                ok = SendAltEvent(false);
-            }
-            if (!ok) {
-                if (!g_altSendFailLogged) {
-                    g_altSendFailLogged = true;
-                    Log(L"Alt 防卡：补发失败，系统拦截了输入注入，请以管理员身份运行本程序。");
+        if (!g_cfg.alt_enabled || !g_altGameRunning || g_altDown ||
+            (GetAsyncKeyState(VK_MENU) & 0x8000) != 0) {
+            // Alt 又被按下 / 功能关闭 / 游戏退出：放弃本轮
+            g_altPendingAt = 0;
+            g_altWaitSince = 0;
+            g_altIdleSince = 0;
+        } else {
+            bool otherKeyDown = AnyOtherKeyDown();
+            if (otherKeyDown) g_altIdleSince = now;
+            bool idleEnough = (g_altIdleSince == 0) || (now - g_altIdleSince >= 30);
+            bool gameForeground = ForegroundIsGame();
+            if (otherKeyDown || !idleEnough || !gameForeground) {
+                // 先别补，保持 pending，下个 tick 再看
+                if (g_altWaitSince == 0) g_altWaitSince = now;
+                if (now - g_altWaitSince >= 5000) {
+                    g_altPendingAt = 0;
+                    g_altWaitSince = 0;
+                    g_altIdleSince = 0;
+                    Log(L"Alt 防卡：等了 5 秒键盘仍未空闲或三角洲不在前台，放弃本次补发。");
                 }
             } else {
-                g_altCount++;
-                wchar_t buf[96];
-                swprintf(buf, 96, L"Alt 防卡：补发 Alt 松开（第 %ld 次）", g_altCount);
-                Log(buf);
-                UpdateAltCountLabel();
+                g_altPendingAt = 0;
+                g_altWaitSince = 0;
+                g_altIdleSince = 0;
+                bool ok;
+                if (g_cfg.alt_mode == 2) {
+                    ok = SendAltEvent(true);
+                    g_altTapUpAt = now + 30;
+                } else {
+                    ok = SendAltEvent(false);
+                }
+                if (!ok) {
+                    if (!g_altSendFailLogged) {
+                        g_altSendFailLogged = true;
+                        Log(L"Alt 防卡：补发失败，系统拦截了输入注入，请以管理员身份运行本程序。");
+                    }
+                } else {
+                    g_altCount++;
+                    wchar_t buf[96];
+                    swprintf(buf, 96, L"Alt 防卡：补发 Alt 松开（第 %ld 次）", g_altCount);
+                    Log(buf);
+                    UpdateAltCountLabel();
+                }
             }
         }
     }
