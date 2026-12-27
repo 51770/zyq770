@@ -39,7 +39,7 @@
 
 // ------------------------------------------------------------ 常量
 static const wchar_t* kAppTitle = L"三角洲游戏助手";
-static const wchar_t* kVersion = L"v1.5";
+static const wchar_t* kVersion = L"v1.6";
 static const wchar_t* kAuthor = L"770";
 static const wchar_t* kDouyinId = L"1241222599";
 static const wchar_t* kDouyinUrl = L"https://www.douyin.com/user/MS4wLjABAAAAEDi9UFfOvhsPU7XgomAaxQYg3lCVqck1HQxJwzvCVQA";
@@ -92,6 +92,10 @@ static std::wstring g_logFilePath;
 // 界面状态
 static COLORREF g_statusColor = RGB(90, 100, 110);
 static COLORREF g_gameLabelColor = RGB(110, 120, 135);
+
+// 自动切换失败气泡只弹一次（之后每 10 秒静默重试，直到成功）
+static bool g_switchFailNotified = false;
+static void Balloon(const wchar_t* title, const wchar_t* text, bool warn = false);
 
 struct Config {
     bool first_run = false;
@@ -198,12 +202,24 @@ static bool ReadAllBytes(const std::wstring& path, std::string& out) {
     out.resize(rd);
     return true;
 }
+// 原子写：先写同目录 .tmp，落盘后再整体替换。避免写到一半断电/崩溃把 config.ini
+// 截断，把 switched / normal_* 这类恢复信息一起弄丢。
 static bool WriteAllBytes(const std::wstring& path, const std::string& data) {
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    std::wstring tmp = path + L".tmp";
+    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
     DWORD wr = 0;
-    WriteFile(h, data.data(), (DWORD)data.size(), &wr, nullptr);
+    BOOL ok = WriteFile(h, data.data(), (DWORD)data.size(), &wr, nullptr);
+    if (ok) FlushFileBuffers(h);
     CloseHandle(h);
+    if (!ok || wr != data.size()) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
     return true;
 }
 static bool IsDir(const std::wstring& p) {
@@ -1034,12 +1050,18 @@ static void RestoreNormal(const std::wstring& reason) {
         int r = ApplyMode(tw, th, tz);
         std::wostringstream ss;
         if (r == 0) {
+            g_switchFailNotified = false;
             ss << reason << L"：已恢复 " << tw << L"\u00D7" << th << L"@" << tz;
             Log(ss.str());
             EnsureOnScreen();
         } else {
             ss << reason << L"：恢复 " << tw << L"\u00D7" << th << L"@" << tz << L" 失败（错误码 " << r << L"：" << ErrText(r) << L"），请在 Windows 显示设置里手动改回";
             Log(ss.str());
+            if (!g_exiting) {
+                std::wstring tip = std::wstring(L"恢复 ") + std::to_wstring(tw) + L"\u00D7" + std::to_wstring(th) +
+                    L" 失败：" + ErrText(r) + L"。请在 Windows 显示设置里手动改回。";
+                Balloon(kAppTitle, tip.c_str(), true);
+            }
         }
     }
     g_switched = false;
@@ -1079,6 +1101,7 @@ static void Tick() {
             std::wostringstream ss;
             if (r == 0) {
                 g_lastFailAttempt = 0;
+                g_switchFailNotified = false;
                 g_switched = true;
                 PersistNormal();
                 if (g_normalW == g_cfg.width && g_normalH == g_cfg.height)
@@ -1095,6 +1118,12 @@ static void Tick() {
                 ss << L"切换到 " << g_cfg.width << L"\u00D7" << g_cfg.height << L"@" << g_cfg.hz << L" 失败（错误码 " << r << L"：" << ErrText(r) << L"），10 秒后重试";
                 Log(ss.str());
                 SetStatus(L"切换到目标分辨率失败，10 秒后重试（详见日志）", RGB(200, 50, 50));
+                if (!g_switchFailNotified) {
+                    g_switchFailNotified = true;
+                    std::wstring tip = std::wstring(L"切换到 ") + std::to_wstring(g_cfg.width) + L"\u00D7" + std::to_wstring(g_cfg.height) +
+                        L"@" + std::to_wstring(g_cfg.hz) + L"Hz 失败：" + ErrText(r) + L"。10 秒后自动重试，详见日志。";
+                    Balloon(kAppTitle, tip.c_str(), true);
+                }
             }
         } else {
             SetStatus(L"已启用 · 等待三角洲启动…", RGB(90, 100, 110));
@@ -1670,14 +1699,14 @@ static void ShowMain() {
     SetForegroundWindow(g_hwnd);
 }
 
-static void Balloon(const wchar_t* title, const wchar_t* text) {
+static void Balloon(const wchar_t* title, const wchar_t* text, bool warn) {
     if (!g_trayAdded) return;
     NOTIFYICONDATAW nid{};
     nid.cbSize = sizeof(nid);
     nid.hWnd = g_hwnd;
     nid.uID = 1;
     nid.uFlags = NIF_INFO;
-    nid.dwInfoFlags = NIIF_INFO;
+    nid.dwInfoFlags = warn ? NIIF_WARNING : NIIF_INFO;
     lstrcpynW(nid.szInfoTitle, title, 63);
     lstrcpynW(nid.szInfo, text, 255);
     Shell_NotifyIconW(NIM_MODIFY, &nid);
@@ -1971,10 +2000,67 @@ static HFONT MakeFont(int pt, int weight, bool underline = false) {
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
 }
 
+// ------------------------------------------------------------ 应急恢复（命令行）
+// DeltaGameHelper.exe --restore [--quiet]
+// 不启动界面、不受“已经在运行”的单实例限制：读 config 里记下的 switched/normal_*，
+// 直接切回；成功后清掉 switched。给“恢复分辨率.bat”应急用。
+static int CliRestore(bool quiet) {
+    LoadConfig();
+    if (!g_cfg.switched || g_cfg.normal_w < 640 || g_cfg.normal_h < 480) {
+        Log(L"命令行 --restore：没有“已切换未恢复”的记录，无需恢复。");
+        if (!quiet)
+            MessageBoxW(nullptr, L"没有找到“已切换但未恢复”的分辨率记录，无需恢复。\n\n如果当前分辨率不对，请在 Windows 设置 → 系统 → 显示 里改回。", kAppTitle, MB_OK | MB_ICONINFORMATION);
+        return 0;
+    }
+    int tw = g_cfg.normal_w, th = g_cfg.normal_h, tz = g_cfg.normal_hz;
+    if (g_cfg.after_fixed && g_cfg.after_w >= 640 && g_cfg.after_h >= 480) {
+        tw = g_cfg.after_w; th = g_cfg.after_h; tz = g_cfg.after_hz;
+    }
+    int r = ApplyMode(tw, th, tz);
+    std::wostringstream ss;
+    ss << L"命令行 --restore：";
+    if (r == 0) {
+        ss << L"已恢复 " << tw << L"\u00D7" << th << L"@" << tz;
+        Log(ss.str());
+        g_cfg.switched = false;
+        g_cfg.normal_w = g_cfg.normal_h = g_cfg.normal_hz = 0;
+        SaveConfig();
+        if (!quiet) {
+            std::wostringstream msg;
+            msg << L"已恢复分辨率：" << tw << L" × " << th << L" @" << tz << L"Hz";
+            MessageBoxW(nullptr, msg.str().c_str(), kAppTitle, MB_OK | MB_ICONINFORMATION);
+        }
+        return 0;
+    }
+    ss << L"恢复 " << tw << L"\u00D7" << th << L"@" << tz << L" 失败（错误码 " << r << L"：" << ErrText(r) << L"）";
+    Log(ss.str());
+    if (!quiet) {
+        std::wostringstream msg;
+        msg << L"恢复 " << tw << L" × " << th << L" 失败（" << ErrText(r) << L"）。\n\n请手动在 Windows 设置 → 系统 → 显示 里改回。";
+        MessageBoxW(nullptr, msg.str().c_str(), kAppTitle, MB_OK | MB_ICONWARNING);
+    }
+    return 1;
+}
+
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     g_hInst = hInstance;
 
     g_logFilePath = ConfigDir() + L"\\app.log";
+
+    // 日志超过 2MB 时轮转到 app.old.log，避免长期使用无限增长
+    {
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        if (GetFileAttributesExW(g_logFilePath.c_str(), GetFileExInfoStandard, &fad) &&
+            fad.nFileSizeHigh == 0 && fad.nFileSizeLow > 2 * 1024 * 1024) {
+            std::wstring oldLog = ConfigDir() + L"\\app.old.log";
+            MoveFileExW(g_logFilePath.c_str(), oldLog.c_str(), MOVEFILE_REPLACE_EXISTING);
+        }
+    }
+
+    // 应急恢复：放在单实例检查之前，助手已经在运行时也能用
+    if (wcsstr(GetCommandLineW(), L"--restore") != nullptr) {
+        return CliRestore(wcsstr(GetCommandLineW(), L"--quiet") != nullptr);
+    }
 
     // 单实例
     HANDLE mutex = CreateMutexW(nullptr, TRUE, L"DeltaGameHelper_SingleInstance_Mutex");
