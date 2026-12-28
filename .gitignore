@@ -1,0 +1,20 @@
+# 编译中间产物 / 产物
+src/*.exe
+src/*.o
+
+# 运行时文件
+helper.log
+helper.old.log
+vfa.selftest.txt
+config.ini.tmp
+
+# 语音模型（42MB，不进仓库；请下载 vosk-model-small-cn-0.22 或用 Release 压缩包）
+model/
+
+# 测试临时目录
+test/
+
+# 系统垃圾
+Thumbs.db
+desktop.ini
+.DS_Store

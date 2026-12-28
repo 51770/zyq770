@@ -1,0 +1,162 @@
+// ------------------------------------------------------------ 配置读写（合并版，配置跟着 exe 走）
+static std::wstring ConfigDir() { return ExeDir(); }
+static std::wstring ConfigPath() { return ConfigDir() + L"\\config.ini"; }
+
+// 首次运行（没有 config.ini）：只读地迁移旧版「三角洲游戏助手」(%APPDATA%\DeltaGameHelper) 的设置
+static void MigrateOldGameHelper() {
+    wchar_t buf[MAX_PATH];
+    if (SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, buf) != S_OK) return;
+    std::string raw;
+    if (!ReadAllBytes(std::wstring(buf) + L"\\DeltaGameHelper\\config.ini", raw)) return;
+    std::wstring all = Utf8ToWide(raw);
+    for (auto& line : SplitLines(all)) {
+        std::wstring l = TrimW(line);
+        if (l.empty() || l[0] == L'#' || l[0] == L';') continue;
+        size_t eq = l.find(L'=');
+        if (eq == std::wstring::npos || eq == 0) continue;
+        std::wstring k = LowerW(TrimW(l.substr(0, eq)));
+        std::wstring v = TrimW(l.substr(eq + 1));
+        bool b = (v == L"1" || LowerW(v) == L"true");
+        if (k == L"enabled") g_cfg.resEnabled = b;
+        else if (k == L"alt_enabled") g_cfg.altEnabled = b;
+        else if (k == L"alt_delay_ms") g_cfg.altDelayMs = _wtoi(v.c_str());
+        else if (k == L"alt_mode") g_cfg.altMode = _wtoi(v.c_str());
+        else if (k == L"width") g_cfg.width = _wtoi(v.c_str());
+        else if (k == L"height") g_cfg.height = _wtoi(v.c_str());
+        else if (k == L"hz") g_cfg.hz = _wtoi(v.c_str());
+        else if (k == L"after_fixed") g_cfg.afterFixed = b;
+        else if (k == L"after_width") g_cfg.afterW = _wtoi(v.c_str());
+        else if (k == L"after_height") g_cfg.afterH = _wtoi(v.c_str());
+        else if (k == L"after_hz") g_cfg.afterHz = _wtoi(v.c_str());
+        else if (k == L"game_dir") g_cfg.gameDir = v;
+        else if (k == L"game_exe") g_cfg.gameExe = v;
+        else if (k == L"restore_delay") g_cfg.restoreDelay = _wtoi(v.c_str());
+        else if (k == L"switched") g_cfg.switched = b;
+        else if (k == L"normal_width") g_cfg.normalW = _wtoi(v.c_str());
+        else if (k == L"normal_height") g_cfg.normalH = _wtoi(v.c_str());
+        else if (k == L"normal_hz") g_cfg.normalHz = _wtoi(v.c_str());
+        else if (k == L"processes") { if (!v.empty() && LowerW(v) != LowerW(kLauncherProcesses)) g_cfg.procs = v; }
+    }
+}
+
+static void LoadConfig() {
+    g_cfg = Config();
+    std::string raw;
+    if (!ReadAllBytes(ConfigPath(), raw)) {
+        MigrateOldGameHelper();
+    } else {
+        std::wstring all = Utf8ToWide(raw);
+        for (auto& line : SplitLines(all)) {
+            std::wstring l = TrimW(line);
+            if (l.empty() || l[0] == L'#' || l[0] == L';') continue;
+            size_t eq = l.find(L'=');
+            if (eq == std::wstring::npos || eq == 0) continue;
+            std::wstring k = LowerW(TrimW(l.substr(0, eq)));
+            std::wstring v = TrimW(l.substr(eq + 1));
+            bool b = (v == L"1" || LowerW(v) == L"true");
+            if (k == L"keywords") g_cfg.keywords = v;
+            else if (k == L"key") g_cfg.key = v;
+            else if (k == L"cooldown_ms") g_cfg.cooldownMs = _wtoi(v.c_str());
+            else if (k == L"only_game") g_cfg.onlyGame = b;
+            else if (k == L"fuzzy") g_cfg.fuzzy = b;
+            else if (k == L"start_on_launch") g_cfg.startOnLaunch = b;
+            else if (k == L"mic_index") g_cfg.micIndex = _wtoi(v.c_str());
+            else if (k == L"processes") { if (!v.empty() && LowerW(v) != LowerW(kLauncherProcesses)) g_cfg.procs = v; }
+            else if (k == L"hotkey") g_cfg.hotkey = v;
+            else if (k == L"auto_mode") g_cfg.autoMode = b;
+            else if (k == L"auto_delay_sec") g_cfg.autoDelaySec = _wtoi(v.c_str());
+            else if (k == L"trigger_mode") g_cfg.triggerMode = _wtoi(v.c_str());
+            else if (k == L"confirm_sec") g_cfg.confirmSec = _wtoi(v.c_str());
+            else if (k == L"beep_volume") g_cfg.beepVolume = _wtoi(v.c_str());
+            else if (k == L"voice_enabled") g_cfg.voiceEnabled = b;
+            else if (k == L"cd_repeat") g_cfg.cdRepeat = _wtoi(v.c_str());
+        else if (k == L"minimize_on_close") g_cfg.minimizeOnClose = b;
+            else if (k == L"alt_enabled") g_cfg.altEnabled = b;
+            else if (k == L"alt_delay_ms") g_cfg.altDelayMs = _wtoi(v.c_str());
+            else if (k == L"alt_mode") g_cfg.altMode = _wtoi(v.c_str());
+            else if (k == L"res_enabled") g_cfg.resEnabled = b;
+            else if (k == L"width") g_cfg.width = _wtoi(v.c_str());
+            else if (k == L"height") g_cfg.height = _wtoi(v.c_str());
+            else if (k == L"hz") g_cfg.hz = _wtoi(v.c_str());
+            else if (k == L"after_fixed") g_cfg.afterFixed = b;
+            else if (k == L"after_width") g_cfg.afterW = _wtoi(v.c_str());
+            else if (k == L"after_height") g_cfg.afterH = _wtoi(v.c_str());
+            else if (k == L"after_hz") g_cfg.afterHz = _wtoi(v.c_str());
+            else if (k == L"game_dir") g_cfg.gameDir = v;
+            else if (k == L"game_exe") g_cfg.gameExe = v;
+            else if (k == L"restore_delay") g_cfg.restoreDelay = _wtoi(v.c_str());
+            else if (k == L"switched") g_cfg.switched = b;
+            else if (k == L"normal_width") g_cfg.normalW = _wtoi(v.c_str());
+            else if (k == L"normal_height") g_cfg.normalH = _wtoi(v.c_str());
+            else if (k == L"normal_hz") g_cfg.normalHz = _wtoi(v.c_str());
+        }
+    }
+    if (g_cfg.cooldownMs < 0) g_cfg.cooldownMs = 0;
+    if (g_cfg.cooldownMs > 60000) g_cfg.cooldownMs = 60000;
+    if (g_cfg.autoDelaySec < 0) g_cfg.autoDelaySec = 0;
+    if (g_cfg.autoDelaySec > 600) g_cfg.autoDelaySec = 600;
+    if (g_cfg.beepVolume < 0) g_cfg.beepVolume = 0;
+    if (g_cfg.beepVolume > 100) g_cfg.beepVolume = 100;
+    if (g_cfg.triggerMode != 1) g_cfg.triggerMode = 0;
+    if (g_cfg.confirmSec < 1) g_cfg.confirmSec = 15;
+    if (g_cfg.confirmSec > 600) g_cfg.confirmSec = 600;
+    if (g_cfg.cdRepeat != 1) g_cfg.cdRepeat = 0;
+    if (g_cfg.altDelayMs < 20) g_cfg.altDelayMs = 20;
+    if (g_cfg.altDelayMs > 5000) g_cfg.altDelayMs = 5000;
+    if (g_cfg.altMode != 1 && g_cfg.altMode != 2) g_cfg.altMode = 1;
+    if (g_cfg.width < 640 || g_cfg.height < 480) { g_cfg.width = 1920; g_cfg.height = 1080; }
+    if (g_cfg.hz < 30) g_cfg.hz = 60;
+    if (g_cfg.restoreDelay < 1) g_cfg.restoreDelay = 1;
+    if (g_cfg.procs.empty()) g_cfg.procs = kDefaultProcess;
+    if (g_cfg.normalW < 640 || g_cfg.normalH < 480) { g_cfg.switched = false; g_cfg.normalW = g_cfg.normalH = g_cfg.normalHz = 0; }
+    if (g_cfg.afterW < 640 || g_cfg.afterH < 480) { g_cfg.afterW = 0; g_cfg.afterH = 0; g_cfg.afterHz = 0; }
+    g_cfg.masterEnabled = true; // 界面上已取消「总开关」，老配置里写 0 也一律视为启用
+}
+
+static void SaveConfig() {
+    Config c;
+    { std::lock_guard<std::mutex> lk(g_cfgMu); c = g_cfg; g_snap = c; }   // 顺手刷新给 worker 线程读的快照
+    std::wostringstream ss;
+    ss << L"# Delta Game Voice Assistant config\r\n";
+    ss << L"# ---- 语音助手\r\n";
+    ss << L"keywords=" << c.keywords << L"\r\n";
+    ss << L"key=" << c.key << L"\r\n";
+    ss << L"cooldown_ms=" << c.cooldownMs << L"\r\n";
+    ss << L"only_game=" << (c.onlyGame ? 1 : 0) << L"\r\n";
+    ss << L"fuzzy=" << (c.fuzzy ? 1 : 0) << L"\r\n";
+    ss << L"start_on_launch=" << (c.startOnLaunch ? 1 : 0) << L"\r\n";
+    ss << L"mic_index=" << c.micIndex << L"\r\n";
+    ss << L"processes=" << c.procs << L"\r\n";
+    ss << L"hotkey=" << c.hotkey << L"\r\n";
+    ss << L"auto_mode=" << (c.autoMode ? 1 : 0) << L"\r\n";
+    ss << L"auto_delay_sec=" << c.autoDelaySec << L"\r\n";
+    ss << L"trigger_mode=" << c.triggerMode << L"\r\n";
+    ss << L"confirm_sec=" << c.confirmSec << L"\r\n";
+    ss << L"beep_volume=" << c.beepVolume << L"\r\n";
+    ss << L"voice_enabled=" << (c.voiceEnabled ? 1 : 0) << L"\r\n";
+    ss << L"cd_repeat=" << c.cdRepeat << L"\r\n";
+    ss << L"minimize_on_close=" << (c.minimizeOnClose ? 1 : 0) << L"\r\n";
+    ss << L"# ---- Alt 防卡\r\n";
+    ss << L"alt_enabled=" << (c.altEnabled ? 1 : 0) << L"\r\n";
+    ss << L"alt_delay_ms=" << c.altDelayMs << L"\r\n";
+    ss << L"alt_mode=" << c.altMode << L"\r\n";
+    ss << L"# ---- 分辨率自动切换\r\n";
+    ss << L"res_enabled=" << (c.resEnabled ? 1 : 0) << L"\r\n";
+    ss << L"width=" << c.width << L"\r\n";
+    ss << L"height=" << c.height << L"\r\n";
+    ss << L"hz=" << c.hz << L"\r\n";
+    ss << L"after_fixed=" << (c.afterFixed ? 1 : 0) << L"\r\n";
+    ss << L"after_width=" << c.afterW << L"\r\n";
+    ss << L"after_height=" << c.afterH << L"\r\n";
+    ss << L"after_hz=" << c.afterHz << L"\r\n";
+    ss << L"game_dir=" << c.gameDir << L"\r\n";
+    ss << L"game_exe=" << c.gameExe << L"\r\n";
+    ss << L"restore_delay=" << c.restoreDelay << L"\r\n";
+    ss << L"switched=" << (c.switched ? 1 : 0) << L"\r\n";
+    ss << L"normal_width=" << c.normalW << L"\r\n";
+    ss << L"normal_height=" << c.normalH << L"\r\n";
+    ss << L"normal_hz=" << c.normalHz << L"\r\n";
+    ss << L"# ---- 全局\r\n";
+    ss << L"master_enabled=" << (c.masterEnabled ? 1 : 0) << L"\r\n";
+    WriteAllBytes(ConfigPath(), WideToUtf8(ss.str()));
+}

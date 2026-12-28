@@ -1,0 +1,206 @@
+// dh.cpp —— Delta Game Voice Assistant v1.9.1（作者 770）
+// 三合一：① 语音助手（本地离线语音识别 → 模拟按键）
+//         ② Alt 防卡（按住 Alt 再按任意键后自动补发 Alt 松开）
+//         ③ 分辨率自动切换（进游戏切到目标分辨率，退出恢复）
+// 语音识别全程离线（随包的 Vosk 中文小模型），运行时不需要联网。
+
+#define NOMINMAX
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
+#ifndef WINVER
+#define WINVER 0x0A00
+#endif
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+
+#include <windows.h>
+#include <windowsx.h>
+#include <commctrl.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <objbase.h>
+#include <shlwapi.h>
+#include <gdiplus.h>
+#include <tlhelp32.h>
+#include <mmsystem.h>
+#include <uxtheme.h>
+#include <mmreg.h>
+
+#include <string>
+#include <vector>
+#include <queue>
+#include <set>
+#include <map>
+#include <sstream>
+#include <algorithm>
+#include <cwchar>
+#include <cstdlib>
+#include <climits>
+#include <cstdio>
+#include <cmath>
+#include <ctime>
+#include <thread>
+#include <atomic>
+#include <mutex>
+#include <random>
+#include <unordered_map>
+
+#include "vosk_api.h"
+#include "pinyin_data.h"
+
+// ------------------------------------------------------------ 常量
+static const wchar_t* kAppTitle = L"Delta Game Voice Assistant";
+static const wchar_t* kVersion = L"v1.9.1";
+static const wchar_t* kAuthor = L"770";
+static const wchar_t* kDouyinId = L"1241222599";
+static const wchar_t* kDouyinUrl = L"https://www.douyin.com/user/MS4wLjABAAAAEDi9UFfOvhsPU7XgomAaxQYg3lCVqck1HQxJwzvCVQA";
+static const wchar_t* kDefaultProcess = L"DeltaForceClient-Win64-Shipping.exe";
+static const wchar_t* kLauncherProcesses = L"delta_force_launcher.exe;DeltaForceClient.exe;DeltaForceClient-Win64-Shipping.exe";
+static const wchar_t* kMainExeName = L"DeltaForceClient-Win64-Shipping.exe";
+static const wchar_t* kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+static const wchar_t* kRunValue = L"DeltaGameVoiceAssistant";
+static const wchar_t* kModelSub = L"model\\vosk-model-small-cn-0.22";
+static const char* kModelRel = "model\\vosk-model-small-cn-0.22";
+
+// 语音线程 → UI 线程的自定义消息（避开 dgh 的 WM_APP+10 / +11）
+#define VWM_LOG       (WM_APP + 20)
+#define VWM_STATUS    (WM_APP + 21)
+#define VWM_HEARD     (WM_APP + 22)
+#define VWM_COUNTDOWN (WM_APP + 23)
+#define VWM_TRIGGER   (WM_APP + 24)
+// 语音定时器（避开 dgh 的 TIMER_TICK/TEST/ALT = 1/2/3）
+#define VTIMER_AUTO      10
+#define VTIMER_COUNTDOWN 11
+
+// 新界面配色
+static const COLORREF kClrBg = RGB(242, 244, 247);
+static const COLORREF kClrCard = RGB(255, 255, 255);
+static const COLORREF kClrBorder = RGB(222, 228, 236);
+static const COLORREF kClrText = RGB(28, 36, 48);
+static const COLORREF kClrMuted = RGB(120, 131, 146);
+static const COLORREF kClrAccent = RGB(32, 176, 116);   // 主强调色（绿）
+static const COLORREF kClrAccent2 = RGB(46, 107, 255);   // 次强调色（蓝）
+static const COLORREF kClrGreen = RGB(22, 163, 74);
+static const COLORREF kClrOrange = RGB(200, 110, 0);
+static const COLORREF kClrRed = RGB(220, 38, 38);
+
+// ------------------------------------------------------------ 配置（三块合一）
+struct Config {
+    // ---- 语音助手
+    std::wstring keywords = L"准备动手";
+    std::wstring key = L"U";
+    int cooldownMs = 3000;
+    bool onlyGame = true;
+    bool fuzzy = true;
+    bool startOnLaunch = true;
+    int micIndex = -1;
+    std::wstring procs = L"DeltaForceClient-Win64-Shipping.exe";
+    std::wstring hotkey = L"ctrl+alt+f9";
+    bool autoMode = true;
+    int autoDelaySec = 10;
+    int triggerMode = 1;
+    int confirmSec = 15;
+    int beepVolume = 8;
+    bool voiceEnabled = false;
+    int cdRepeat = 0;
+    // ---- Alt 防卡
+    bool altEnabled = false;
+    int altDelayMs = 2000;
+    int altMode = 1;
+    // ---- 分辨率自动切换
+    bool resEnabled = false;
+    int width = 2304, height = 1440, hz = 210;
+    bool afterFixed = true;
+    int afterW = 2560, afterH = 1440, afterHz = 210;
+    std::wstring gameDir = L"D:\\游戏\\Delta Force\\Delta Force\\DeltaForce\\Binaries\\Win64";
+    std::wstring gameExe = L"D:\\游戏\\Delta Force\\Delta Force\\DeltaForce\\Binaries\\Win64\\DeltaForceClient-Win64-Shipping.exe";
+    int restoreDelay = 1;
+    bool switched = false;
+    int normalW = 0, normalH = 0, normalHz = 0;
+    bool minimizeOnClose = true;   // 关闭窗口时最小化到托盘（false = 直接退出）
+    // ---- 全局总开关
+    bool masterEnabled = true;
+};
+static Config g_cfg;
+static std::mutex g_cfgMu;
+static HWND g_hwnd = nullptr;
+static void LoadConfig();
+static void SaveConfig();
+static void Log(const std::wstring& msg);
+static std::wstring ConfigDir();
+static void ApplyUiToConfig();
+static void UpdateVoiceStatus();
+static void ApplyMasterSwitch(bool on);
+static void ChkSet(HWND h, bool on);
+static bool ChkGet(HWND h);
+
+// 界面新增控件 ID / 语音控件 ID（避开 dgh 的 1001~1199、2001+）
+enum {
+    IDC_CHK_MASTER = 1200, IDC_CHK_VOICE, IDC_SUB,
+    IDC_TITLE_SEC1, IDC_TITLE_SEC2, IDC_TITLE_SEC3, IDC_TITLE_SEC4,
+    IDC_LBL_KW, IDC_LBL_KEY, IDC_LBL_MODE, IDC_LBL_AFTER, IDC_LBL_CD,
+    IDC_LBL_HK, IDC_LBL_MIC, IDC_LBL_VOL, IDC_LBL_DELAY, IDC_LBL_GAME,
+    IDC_VSTATUS, IDC_VHEARD, IDC_LBL_GENERIC, IDC_SEC_TITLE, IDC_VLBL_HINT,
+    IDC_BTN_DOUYIN, IDC_BTN_OPENFOLDER, IDC_BTN_OPENLOG, IDC_TXT_CFG, IDC_TXT_LOG, IDC_TXT_VER, IDC_TXT_MODEL, IDC_TXT_AUTHOR,
+    IDC_ALT_HINT2, IDC_RES_HINT, IDC_CHK_MINCLOSE,
+};
+enum {
+    VIDC_ED_KEYWORD = 4001, VIDC_ED_KEY, VIDC_ED_COOLDOWN, VIDC_ED_PROCS, VIDC_CB_MIC, VIDC_CHK_ONLYGAME, VIDC_CHK_FUZZY,
+    VIDC_BTN_TOGGLE, VIDC_BTN_TEST, VIDC_BTN_SAVE, VIDC_LBL_HEARD,
+    VIDC_LBL_HINT, VIDC_LBL_HINT2, VIDC_ED_HOTKEY, VIDC_CHK_AUTO, VIDC_ED_AUTODELAY, VIDC_RB_IMMEDIATE, VIDC_RB_CONFIRM,
+    VIDC_ED_CONFIRMSEC, VIDC_SLD_VOL, VIDC_LBL_VOLVAL, VIDC_BTN_PREVIEW, VIDC_RB_NEXT_ROUND, VIDC_RB_CDREPEAT,
+};
+
+// ------------------------------------------------------------ 全局（语音助手）
+static HWND g_vEdKeyword = nullptr, g_vEdKey = nullptr, g_vEdCooldown = nullptr, g_vCbMic = nullptr;
+static HWND g_vChkOnlyGame = nullptr, g_vChkFuzzy = nullptr, g_vChkAuto = nullptr, g_vEdAutoDelay = nullptr;
+static HWND g_vEdHotkey = nullptr, g_vEdConfirmSec = nullptr, g_vRbImmediate = nullptr, g_vRbConfirm = nullptr;
+static HWND g_vRbNextRound = nullptr, g_vRbCdRepeat = nullptr, g_vSldVol = nullptr, g_vLblVolVal = nullptr, g_vBtnPreview = nullptr;
+static HWND g_vLblCd = nullptr, g_vHntCd = nullptr, g_vHntConfirmSec = nullptr, g_vLblAfter = nullptr;
+static HWND g_vLblVol = nullptr;   // 「提示音音量」标签（立即触发时和音量控件一起置灰）
+static HWND g_vChkVoice = nullptr, g_vChkMaster = nullptr, g_vBtnToggle = nullptr, g_vBtnTest = nullptr, g_vBtnSave = nullptr;
+static HWND g_vStatus = nullptr, g_vHeard = nullptr;
+static COLORREF g_vStatusColor = RGB(30, 100, 220);
+
+static std::vector<BYTE> g_wavStart, g_wavEnd, g_wavPreview; // 提示音内存 WAV（需一直有效）
+static std::wstring g_exeDir, g_modelDir;
+static std::atomic<bool> g_running{false};
+static std::atomic<bool> g_workerAlive{false};   // worker 线程是否还在跑（停止时不等它，退出后由 ReapWorker 回收）
+static bool g_startPending = false;              // 上一次 worker 还没退完，等它退完自动开始监听
+static Config g_snap;                            // 给 worker 线程读的配置快照（读写都在 g_cfgMu 内，避免跨线程读 g_cfg）
+static std::thread g_worker;
+static std::atomic<int> g_triggers{0};
+static std::atomic<unsigned long long> g_lastTriggerTick{0};
+static std::atomic<long long> g_lastTriggerEpoch{0};
+static bool g_gamePresent = false;            // 自动检测：语音用的游戏进程状态
+static bool g_userPaused = false;
+static unsigned long long g_lastAutoStartAttempt = 0;
+static unsigned long long g_gameSeenAt = 0;
+static bool g_hotkeyRegistered = false;
+static std::atomic<bool> g_cdActive{false};
+static unsigned long long g_cdStart = 0;
+static int g_cdTotalMs = 10000;
+static bool g_cdLeftWasDown = false;
+static int g_cdTriggerCount = 0;
+static std::unordered_map<wchar_t, std::wstring> g_py; // 单字 → 拼音
+static HFONT g_fontSection = nullptr;
+static HFONT g_fontPageTitle = nullptr;
+static HBRUSH g_editBrush = nullptr, g_editDisBrush = nullptr;
+static HWND g_hTxtCfg = nullptr, g_hTxtLog = nullptr, g_hTxtVer = nullptr, g_hTxtModel = nullptr;
+static HWND g_hBtnDouyin = nullptr, g_hBtnReward = nullptr;
+
+// ------------------------------------------------------------ 日志（语音线程只投递，UI 线程写）
+static void PostLog(const std::wstring& line) {
+    if (g_hwnd) PostMessageW(g_hwnd, VWM_LOG, 0, (LPARAM)new std::wstring(line));
+}
+static void PostStatus(const std::wstring& s) {
+    if (g_hwnd) PostMessageW(g_hwnd, VWM_STATUS, 0, (LPARAM)new std::wstring(s));
+}
+static void PostHeard(const std::wstring& s) {
+    if (g_hwnd) PostMessageW(g_hwnd, VWM_HEARD, 0, (LPARAM)new std::wstring(s));
+}

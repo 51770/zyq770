@@ -1,56 +1,3 @@
-// 三角洲游戏助手 v1.0  (作者: 770)
-// 原生 Win32 C++ 单文件双功能：① 分辨率自动切换（原三角洲分辨率助手 v2.2）
-//                            ② Alt 防卡（原三角洲 Alt 防卡助手 v1.0）
-// 两个功能各有独立开关。配置在 %APPDATA%\DeltaGameHelper\config.ini，与原 DeltaResHelper 完全隔离。
-// 编译: g++ -std=c++17 -O2 -municode -mwindows -DUNICODE -D_UNICODE -finput-charset=UTF-8 -static -s dgh.cpp app_res.o
-//       -o DeltaGameHelper.exe -lcomctl32 -lole32 -luuid -lgdiplus -lgdi32 -luser32 -lshell32 -ladvapi32 -lshlwapi
-
-#define NOMINMAX
-#ifndef UNICODE
-#define UNICODE
-#endif
-#ifndef _UNICODE
-#define _UNICODE
-#endif
-#define WINVER 0x0A00
-#define _WIN32_WINNT 0x0A00
-
-#include <windows.h>
-#include <windowsx.h>
-#include <commctrl.h>
-#include <shellapi.h>
-#include <shlobj.h>
-#include <objbase.h>
-#include <shlwapi.h>
-#include <gdiplus.h>
-#include <tlhelp32.h>
-
-#include <string>
-#include <vector>
-#include <queue>
-#include <set>
-#include <map>
-#include <sstream>
-#include <algorithm>
-#include <cwchar>
-#include <cstdlib>
-#include <climits>
-#include <cstdio>
-
-// ------------------------------------------------------------ 常量
-static const wchar_t* kAppTitle = L"三角洲游戏助手";
-static const wchar_t* kVersion = L"v1.7";
-static const wchar_t* kAuthor = L"770";
-static const wchar_t* kDouyinId = L"1241222599";
-static const wchar_t* kDouyinUrl = L"https://www.douyin.com/user/MS4wLjABAAAAEDi9UFfOvhsPU7XgomAaxQYg3lCVqck1HQxJwzvCVQA";
-// 只监控游戏主进程（v2.2 起回到 v2.0 的触发方式：启动器不算）
-static const wchar_t* kDefaultProcess = L"DeltaForceClient-Win64-Shipping.exe";
-// v2.1 用过的“启动器 + 引导 + 主进程”名单，仅用于迁移回单一主进程
-static const wchar_t* kLauncherProcesses = L"delta_force_launcher.exe;DeltaForceClient.exe;DeltaForceClient-Win64-Shipping.exe";
-static const wchar_t* kMainExeName = L"DeltaForceClient-Win64-Shipping.exe";
-static const wchar_t* kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-static const wchar_t* kRunValue = L"DeltaGameHelper";
-
 // 控件 ID
 enum {
     IDC_TITLE = 1001, IDC_VER, IDC_LINK, IDC_DESC,
@@ -72,7 +19,6 @@ enum {
 
 // ------------------------------------------------------------ 全局
 static HINSTANCE g_hInst = nullptr;
-static HWND g_hwnd = nullptr;
 static HICON g_iconBig = nullptr, g_iconSmall = nullptr;
 static HFONT g_font = nullptr, g_fontBold = nullptr, g_fontTitle = nullptr, g_fontSmall = nullptr, g_fontLog = nullptr, g_fontRewardTitle = nullptr;
 static HBRUSH g_bgBrush = nullptr, g_whiteBrush = nullptr;
@@ -83,36 +29,19 @@ static int g_dpi = 96;
 static HWND g_hChkEnable = nullptr;
 static HWND g_hComboRes = nullptr, g_hComboHz = nullptr;
 static HWND g_hCur = nullptr, g_hGameLabel = nullptr, g_hBtnDetect = nullptr;
-static HWND g_hChkAutoStart = nullptr, g_hStatus = nullptr, g_hLog = nullptr, g_hBtnTest = nullptr;
+static HWND g_hChkAutoStart = nullptr, g_hChkMinClose = nullptr, g_hStatus = nullptr, g_hLog = nullptr, g_hBtnTest = nullptr;
 static HWND g_hLink = nullptr, g_hTip = nullptr;
 static HWND g_hChkAlt = nullptr, g_hAltCount = nullptr, g_hAltDelay = nullptr;
 static HWND g_hChkRes2 = nullptr, g_hComboRes2 = nullptr, g_hComboHz2 = nullptr;
 static std::wstring g_logFilePath;
 
 // 界面状态
-static COLORREF g_statusColor = RGB(90, 100, 110);
+static COLORREF g_statusColor = RGB(110, 120, 133);
 static COLORREF g_gameLabelColor = RGB(110, 120, 135);
 
 // 自动切换失败气泡只弹一次（之后每 10 秒静默重试，直到成功）
 static bool g_switchFailNotified = false;
 static void Balloon(const wchar_t* title, const wchar_t* text, bool warn = false);
-
-struct Config {
-    bool first_run = false;
-    bool enabled = false;                // 分辨率自动切换（默认不勾，用户自己开）
-    bool alt_enabled = false;            // Alt 防卡（默认不勾，用户自己开）
-    int alt_delay_ms = 2000;
-    int alt_mode = 1;                    // 1 = 只补发 Alt 松开；2 = 补一次完整 Alt 按下+松开
-    int width = 1920, height = 1080, hz = 60;
-    bool after_fixed = false;            // 退出游戏后固定使用指定分辨率（否则恢复进入游戏前的分辨率）
-    int after_w = 0, after_h = 0, after_hz = 0;
-    std::wstring processes = kDefaultProcess;
-    std::wstring game_dir, game_exe;
-    int restore_delay = 1;
-    bool switched = false;
-    int normal_w = 0, normal_h = 0, normal_hz = 0;
-};
-static Config g_cfg;
 
 struct Mode { int w, h, hz; };
 static std::vector<Mode> g_modes;
@@ -245,41 +174,6 @@ static std::wstring ExeDir() {
     return DirNameOf(std::wstring(buf, n));
 }
 
-// ------------------------------------------------------------ 配置
-static std::wstring ConfigDir() {
-    wchar_t buf[MAX_PATH];
-    if (SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, buf) != S_OK) return L"";
-    return std::wstring(buf) + L"\\DeltaGameHelper";
-}
-static std::wstring ConfigPath() { return ConfigDir() + L"\\config.ini"; }
-
-// 首次运行（本程序还没有 config.ini）：只读地取一次旧版分辨率助手的设置作为初值，
-// 绝不修改旧助手(%APPDATA%\DeltaResHelper)的任何文件。旧配置不存在就保持默认。
-static void ImportOldResSettings() {
-    std::string raw;
-    wchar_t buf[MAX_PATH];
-    if (SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, buf) != S_OK) return;
-    std::wstring oldPath = std::wstring(buf) + L"\\DeltaResHelper\\config.ini";
-    if (!ReadAllBytes(oldPath, raw)) return;
-    std::wstring all = Utf8ToWide(raw);
-    for (auto& line : SplitLines(all)) {
-        std::wstring l = TrimW(line);
-        if (l.empty() || l[0] == L'#' || l[0] == L';') continue;
-        size_t eq = l.find(L'=');
-        if (eq == std::wstring::npos || eq == 0) continue;
-        std::wstring k = LowerW(TrimW(l.substr(0, eq)));
-        std::wstring v = TrimW(l.substr(eq + 1));
-        // 注意：不导入 enabled —— 首次运行所有功能一律默认不勾，由用户自己决定
-        if (k == L"width") g_cfg.width = _wtoi(v.c_str());
-        else if (k == L"height") g_cfg.height = _wtoi(v.c_str());
-        else if (k == L"hz") g_cfg.hz = _wtoi(v.c_str());
-        else if (k == L"processes") { if (!v.empty()) g_cfg.processes = v; }
-        else if (k == L"game_dir") g_cfg.game_dir = v;
-        else if (k == L"game_exe") g_cfg.game_exe = v;
-        else if (k == L"restore_delay") g_cfg.restore_delay = _wtoi(v.c_str());
-    }
-}
-
 // 进程名列表（分号/逗号分隔）的工具函数
 static std::vector<std::wstring> SplitNames(const std::wstring& s) {
     std::vector<std::wstring> out;
@@ -295,79 +189,6 @@ static std::vector<std::wstring> SplitNames(const std::wstring& s) {
     if (!t.empty()) out.push_back(t);
     return out;
 }
-static void LoadConfig() {
-    g_cfg = Config();
-    std::string raw;
-    if (!ReadAllBytes(ConfigPath(), raw)) { g_cfg.first_run = true; ImportOldResSettings(); }
-    std::wstring all = Utf8ToWide(raw);
-    for (auto& line : SplitLines(all)) {
-        std::wstring l = TrimW(line);
-        if (l.empty() || l[0] == L'#' || l[0] == L';') continue;
-        size_t eq = l.find(L'=');
-        if (eq == std::wstring::npos || eq == 0) continue;
-        std::wstring k = LowerW(TrimW(l.substr(0, eq)));
-        std::wstring v = TrimW(l.substr(eq + 1));
-        if (k == L"enabled") g_cfg.enabled = (v == L"1" || LowerW(v) == L"true");
-        else if (k == L"width") g_cfg.width = _wtoi(v.c_str());
-        else if (k == L"height") g_cfg.height = _wtoi(v.c_str());
-        else if (k == L"hz") g_cfg.hz = _wtoi(v.c_str());
-        else if (k == L"processes") { if (!v.empty()) g_cfg.processes = v; }
-        else if (k == L"game_dir") g_cfg.game_dir = v;
-        else if (k == L"game_exe") g_cfg.game_exe = v;
-        else if (k == L"restore_delay") g_cfg.restore_delay = _wtoi(v.c_str());
-        else if (k == L"switched") g_cfg.switched = (v == L"1" || LowerW(v) == L"true");
-        else if (k == L"normal_width") g_cfg.normal_w = _wtoi(v.c_str());
-        else if (k == L"normal_height") g_cfg.normal_h = _wtoi(v.c_str());
-        else if (k == L"normal_hz") g_cfg.normal_hz = _wtoi(v.c_str());
-        else if (k == L"alt_enabled") g_cfg.alt_enabled = (v == L"1" || LowerW(v) == L"true");
-        else if (k == L"alt_delay_ms") g_cfg.alt_delay_ms = _wtoi(v.c_str());
-        else if (k == L"alt_mode") g_cfg.alt_mode = _wtoi(v.c_str());
-        else if (k == L"after_fixed") g_cfg.after_fixed = (v == L"1" || LowerW(v) == L"true");
-        else if (k == L"after_width") g_cfg.after_w = _wtoi(v.c_str());
-        else if (k == L"after_height") g_cfg.after_h = _wtoi(v.c_str());
-        else if (k == L"after_hz") g_cfg.after_hz = _wtoi(v.c_str());
-    }
-    // v2.1 → v2.2 迁移：触发方式回到只监控游戏主进程（去掉启动器/引导进程）
-    if (LowerW(g_cfg.processes) == LowerW(kLauncherProcesses)) g_cfg.processes = kDefaultProcess;
-    if (g_cfg.width < 640 || g_cfg.height < 480) { g_cfg.width = 1920; g_cfg.height = 1080; }
-    if (g_cfg.hz < 30) g_cfg.hz = 60;
-    if (g_cfg.restore_delay < 1) g_cfg.restore_delay = 1;
-    if (g_cfg.processes.empty()) g_cfg.processes = kDefaultProcess;
-    if (g_cfg.normal_w < 640 || g_cfg.normal_h < 480) { g_cfg.switched = false; g_cfg.normal_w = g_cfg.normal_h = g_cfg.normal_hz = 0; }
-    if (g_cfg.alt_delay_ms < 20) g_cfg.alt_delay_ms = 20;
-    if (g_cfg.alt_delay_ms > 5000) g_cfg.alt_delay_ms = 5000;
-    if (g_cfg.alt_mode != 1 && g_cfg.alt_mode != 2) g_cfg.alt_mode = 1;
-    if (g_cfg.after_w < 640 || g_cfg.after_h < 480) { g_cfg.after_w = 0; g_cfg.after_h = 0; g_cfg.after_hz = 0; }
-}
-
-static void SaveConfig() {
-    std::wstring dir = ConfigDir();
-    if (!dir.empty() && !IsDir(dir)) CreateDirectoryW(dir.c_str(), nullptr);
-    std::wostringstream ss;
-    ss << L"# DeltaGameHelper config - edit then restart the app\r\n";
-    ss << L"enabled=" << (g_cfg.enabled ? 1 : 0) << L"\r\n";
-    ss << L"alt_enabled=" << (g_cfg.alt_enabled ? 1 : 0) << L"\r\n";
-    ss << L"alt_delay_ms=" << g_cfg.alt_delay_ms << L"\r\n";
-    ss << L"alt_mode=" << g_cfg.alt_mode << L"\r\n";
-    ss << L"width=" << g_cfg.width << L"\r\n";
-    ss << L"height=" << g_cfg.height << L"\r\n";
-    ss << L"hz=" << g_cfg.hz << L"\r\n";
-    ss << L"after_fixed=" << (g_cfg.after_fixed ? 1 : 0) << L"\r\n";
-    ss << L"after_width=" << g_cfg.after_w << L"\r\n";
-    ss << L"after_height=" << g_cfg.after_h << L"\r\n";
-    ss << L"after_hz=" << g_cfg.after_hz << L"\r\n";
-    ss << L"processes=" << g_cfg.processes << L"\r\n";
-    ss << L"game_dir=" << g_cfg.game_dir << L"\r\n";
-    ss << L"game_exe=" << g_cfg.game_exe << L"\r\n";
-    ss << L"restore_delay=" << g_cfg.restore_delay << L"\r\n";
-    ss << L"switched=" << (g_cfg.switched ? 1 : 0) << L"\r\n";
-    ss << L"normal_width=" << g_cfg.normal_w << L"\r\n";
-    ss << L"normal_height=" << g_cfg.normal_h << L"\r\n";
-    ss << L"normal_hz=" << g_cfg.normal_hz << L"\r\n";
-    WriteAllBytes(ConfigPath(), WideToUtf8(ss.str()));
-}
-
-// ------------------------------------------------------------ 开机自启
 static bool IsAutoStart() {
     HKEY k;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_READ, &k) != ERROR_SUCCESS) return false;
@@ -389,6 +210,8 @@ static void SetAutoStart(bool on) {
         RegSetValueExW(k, kRunValue, 0, REG_SZ, (const BYTE*)val.c_str(), (DWORD)((val.size() + 1) * sizeof(wchar_t)));
     } else {
         RegDeleteValueW(k, kRunValue);
+        RegDeleteValueW(k, L"DeltaHelper");        // 旧版本用过的键名，顺手清理
+        RegDeleteValueW(k, L"DeltaGameHelper");
     }
     RegCloseKey(k);
 }
@@ -499,7 +322,7 @@ static void LoadModes() {
         std::wstring t = std::to_wstring(r.first) + L" \u00D7 " + std::to_wstring(r.second);
         SendMessageW(g_hComboRes, CB_ADDSTRING, 0, (LPARAM)t.c_str());
     }
-    if (g_resolutions.empty()) { SetStatus(L"无法枚举显示器模式，自动切换不可用", RGB(200, 50, 50)); return; }
+    if (g_resolutions.empty()) { SetStatus(L"无法枚举显示器模式，自动切换不可用", RGB(210, 60, 60)); return; }
 
     int sel = -1;
     for (size_t i = 0; i < g_resolutions.size(); i++) {
@@ -565,7 +388,7 @@ static void FillAfterHz(int w, int h, int preferred, bool updateCfg) {
     }
     if (idx < 0) idx = (idx60 >= 0) ? idx60 : 0;
     SendMessageW(g_hComboHz2, CB_SETCURSEL, (WPARAM)idx, 0);
-    if (updateCfg) g_cfg.after_hz = hzs[idx];
+    if (updateCfg) g_cfg.afterHz = hzs[idx];
 }
 
 static void LoadAfterCombos() {
@@ -576,13 +399,13 @@ static void LoadAfterCombos() {
         SendMessageW(g_hComboRes2, CB_ADDSTRING, 0, (LPARAM)t.c_str());
     }
     if (g_resolutions.empty()) return;
-    if (g_cfg.after_w < 640 || g_cfg.after_h < 480) {
+    if (g_cfg.afterW < 640 || g_cfg.afterH < 480) {
         int cw, ch, cz;
-        if (GetCurrentMode(cw, ch, cz)) { g_cfg.after_w = cw; g_cfg.after_h = ch; g_cfg.after_hz = cz; }
+        if (GetCurrentMode(cw, ch, cz)) { g_cfg.afterW = cw; g_cfg.afterH = ch; g_cfg.afterHz = cz; }
     }
     int sel = -1;
     for (size_t i = 0; i < g_resolutions.size(); i++) {
-        if (g_resolutions[i].first == g_cfg.after_w && g_resolutions[i].second == g_cfg.after_h) { sel = (int)i; break; }
+        if (g_resolutions[i].first == g_cfg.afterW && g_resolutions[i].second == g_cfg.afterH) { sel = (int)i; break; }
     }
     if (sel < 0) {
         int cw, ch, cz;
@@ -594,17 +417,17 @@ static void LoadAfterCombos() {
     }
     if (sel < 0) sel = 0;
     SendMessageW(g_hComboRes2, CB_SETCURSEL, (WPARAM)sel, 0);
-    g_cfg.after_w = g_resolutions[sel].first;
-    g_cfg.after_h = g_resolutions[sel].second;
-    FillAfterHz(g_cfg.after_w, g_cfg.after_h, g_cfg.after_hz, true);
+    g_cfg.afterW = g_resolutions[sel].first;
+    g_cfg.afterH = g_resolutions[sel].second;
+    FillAfterHz(g_cfg.afterW, g_cfg.afterH, g_cfg.afterHz, true);
 }
 
 static void OnAfterResChanged() {
     int idx = (int)SendMessageW(g_hComboRes2, CB_GETCURSEL, 0, 0);
     if (idx < 0 || idx >= (int)g_resolutions.size()) return;
-    g_cfg.after_w = g_resolutions[idx].first;
-    g_cfg.after_h = g_resolutions[idx].second;
-    FillAfterHz(g_cfg.after_w, g_cfg.after_h, g_cfg.after_hz, true);
+    g_cfg.afterW = g_resolutions[idx].first;
+    g_cfg.afterH = g_resolutions[idx].second;
+    FillAfterHz(g_cfg.afterW, g_cfg.afterH, g_cfg.afterHz, true);
     SaveConfig();
 }
 static void OnAfterHzChanged() {
@@ -612,7 +435,7 @@ static void OnAfterHzChanged() {
     if (idx < 0) return;
     wchar_t buf[32] = { 0 };
     SendMessageW(g_hComboHz2, CB_GETLBTEXT, (WPARAM)idx, (LPARAM)buf);
-    g_cfg.after_hz = _wtoi(buf);
+    g_cfg.afterHz = _wtoi(buf);
     SaveConfig();
 }
 
@@ -625,16 +448,16 @@ static std::wstring ShortenPath(const std::wstring& p, int max) {
 }
 
 static void UpdateGameLabel() {
-    std::wstring exe = g_cfg.game_exe;
+    std::wstring exe = g_cfg.gameExe;
     bool exists = !exe.empty() && PathExists(exe);
     std::wstring text, tip;
     if (exists) {
         text = exe;
-        g_gameLabelColor = RGB(30, 100, 60);
+        g_gameLabelColor = RGB(30, 130, 80);
         tip = exe;
     } else if (!exe.empty()) {
         text = L"上次路径已失效：" + ShortenPath(exe, 46) + L"，请重新检测";
-        g_gameLabelColor = RGB(190, 110, 0);
+        g_gameLabelColor = RGB(200, 110, 0);
         tip = exe;
     } else {
         text = L"尚未检测，点右侧「自动检测并应用」";
@@ -1014,7 +837,7 @@ static std::wstring Detect(const std::wstring& hintExe) {
 static bool IsGameRunning() {
     // 只看名单里的进程（默认只有游戏主进程 DeltaForceClient-Win64-Shipping.exe），
     // 不做其它路径/启动器判断（v2.2 回到 v2.0 的触发方式）
-    std::vector<std::wstring> names = SplitNames(g_cfg.processes);
+    std::vector<std::wstring> names = SplitNames(g_cfg.procs);
     if (names.empty()) names = SplitNames(kDefaultProcess);
 
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -1037,17 +860,17 @@ static bool IsGameRunning() {
 
 static void PersistNormal() {
     g_cfg.switched = true;
-    g_cfg.normal_w = g_normalW;
-    g_cfg.normal_h = g_normalH;
-    g_cfg.normal_hz = g_normalHz;
+    g_cfg.normalW = g_normalW;
+    g_cfg.normalH = g_normalH;
+    g_cfg.normalHz = g_normalHz;
     SaveConfig();
 }
 
 static void RestoreNormal(const std::wstring& reason) {
     if (g_normalValid) {
         int tw = g_normalW, th = g_normalH, tz = g_normalHz;
-        if (g_cfg.after_fixed && g_cfg.after_w >= 640 && g_cfg.after_h >= 480) {
-            tw = g_cfg.after_w; th = g_cfg.after_h; tz = g_cfg.after_hz;
+        if (g_cfg.afterFixed && g_cfg.afterW >= 640 && g_cfg.afterH >= 480) {
+            tw = g_cfg.afterW; th = g_cfg.afterH; tz = g_cfg.afterHz;
         }
         int r = ApplyMode(tw, th, tz);
         std::wostringstream ss;
@@ -1071,10 +894,10 @@ static void RestoreNormal(const std::wstring& reason) {
     g_goneSince = 0;
     g_lastFailAttempt = 0;
     g_cfg.switched = false;
-    g_cfg.normal_w = 0; g_cfg.normal_h = 0; g_cfg.normal_hz = 0;
+    g_cfg.normalW = 0; g_cfg.normalH = 0; g_cfg.normalHz = 0;
     SaveConfig();
     UpdateCurrentLabel();
-    SetStatus(L"已恢复分辨率 · 等待三角洲启动…", RGB(90, 100, 110));
+    SetStatus(L"已恢复分辨率 · 等待三角洲启动…", RGB(110, 120, 133));
 }
 
 static void Tick() {
@@ -1084,7 +907,7 @@ static void Tick() {
     g_altGameRunning = running;
     if (running) g_goneSince = 0;
 
-    if (!g_cfg.enabled) {
+    if (!g_cfg.resEnabled || !g_cfg.masterEnabled) {
         if (g_switched) RestoreNormal(L"已停用自动切换");
         SetStatus(running ? L"已停用 · 三角洲正在运行（不会改分辨率）" : L"已停用 · 不会自动改分辨率", RGB(150, 150, 150));
         return;
@@ -1098,7 +921,7 @@ static void Tick() {
                 int cw, ch, cz;
                 if (GetCurrentMode(cw, ch, cz)) { g_normalW = cw; g_normalH = ch; g_normalHz = cz; g_normalValid = true; }
             }
-            if (!g_normalValid) { SetStatus(L"无法读取当前分辨率，暂不能切换", RGB(200, 50, 50)); return; }
+            if (!g_normalValid) { SetStatus(L"无法读取当前分辨率，暂不能切换", RGB(210, 60, 60)); return; }
             int r = ApplyMode(g_cfg.width, g_cfg.height, g_cfg.hz);
             std::wostringstream ss;
             if (r == 0) {
@@ -1114,12 +937,12 @@ static void Tick() {
                 EnsureOnScreen();
                 std::wostringstream st;
                 st << L"三角洲运行中 · 已切换为 " << g_cfg.width << L"\u00D7" << g_cfg.height << L"@" << g_cfg.hz << L"（完全退出后恢复）";
-                SetStatus(st.str(), RGB(0, 140, 70));
+                SetStatus(st.str(), RGB(30, 130, 80));
             } else {
                 g_lastFailAttempt = now;
                 ss << L"切换到 " << g_cfg.width << L"\u00D7" << g_cfg.height << L"@" << g_cfg.hz << L" 失败（错误码 " << r << L"：" << ErrText(r) << L"），10 秒后重试";
                 Log(ss.str());
-                SetStatus(L"切换到目标分辨率失败，10 秒后重试（详见日志）", RGB(200, 50, 50));
+                SetStatus(L"切换到目标分辨率失败，10 秒后重试（详见日志）", RGB(210, 60, 60));
                 if (!g_switchFailNotified) {
                     g_switchFailNotified = true;
                     std::wstring tip = std::wstring(L"切换到 ") + std::to_wstring(g_cfg.width) + L"\u00D7" + std::to_wstring(g_cfg.height) +
@@ -1128,7 +951,7 @@ static void Tick() {
                 }
             }
         } else {
-            SetStatus(L"已启用 · 等待三角洲启动…", RGB(90, 100, 110));
+            SetStatus(L"已启用 · 等待三角洲启动…", RGB(110, 120, 133));
         }
         return;
     }
@@ -1136,16 +959,16 @@ static void Tick() {
     if (running) {
         std::wostringstream st;
         st << L"三角洲运行中 · 已切换为 " << g_cfg.width << L"\u00D7" << g_cfg.height << L"@" << g_cfg.hz << L"（完全退出后恢复）";
-        SetStatus(st.str(), RGB(0, 140, 70));
+        SetStatus(st.str(), RGB(30, 130, 80));
     } else {
         ULONGLONG now = GetTickCount64();
         if (g_goneSince == 0) g_goneSince = now;
         double elapsed = (double)(now - g_goneSince) / 1000.0;
-        if (elapsed >= g_cfg.restore_delay) {
+        if (elapsed >= g_cfg.restoreDelay) {
             RestoreNormal(L"三角洲已完全退出");
         } else {
-            int remain = (int)(g_cfg.restore_delay - elapsed);
-            if ((double)remain < (g_cfg.restore_delay - elapsed)) remain++;
+            int remain = (int)(g_cfg.restoreDelay - elapsed);
+            if ((double)remain < (g_cfg.restoreDelay - elapsed)) remain++;
             std::wostringstream ss;
             ss << L"三角洲已退出 · " << remain << L" 秒后恢复原分辨率（期间重新启动则不恢复）";
             SetStatus(ss.str(), RGB(200, 110, 0));
@@ -1154,10 +977,10 @@ static void Tick() {
 }
 
 static void ApplyEnabled(bool v) {
-    if (g_cfg.enabled == v) return;
-    g_cfg.enabled = v;
+    if (g_cfg.resEnabled == v) return;
+    g_cfg.resEnabled = v;
     SaveConfig();
-    SendMessageW(g_hChkEnable, BM_SETCHECK, v ? BST_CHECKED : BST_UNCHECKED, 0);
+    ChkSet(g_hChkEnable, v);
     if (!v) {
         if (g_switched) RestoreNormal(L"已停用自动切换");
         SetStatus(L"已停用 · 不会自动改分辨率", RGB(150, 150, 150));
@@ -1165,7 +988,7 @@ static void ApplyEnabled(bool v) {
     } else {
         g_goneSince = 0;
         g_lastFailAttempt = 0;
-        SetStatus(L"已启用 · 等待三角洲启动…", RGB(90, 100, 110));
+        SetStatus(L"已启用 · 等待三角洲启动…", RGB(110, 120, 133));
         Log(L"已启用自动切换。");
     }
 }
@@ -1196,7 +1019,7 @@ static bool ForegroundIsGame() {
     CloseHandle(h);
     if (!ok) return false;
     std::wstring fn = LowerW(FileNameOf(std::wstring(path, sz)));
-    std::vector<std::wstring> names = SplitNames(g_cfg.processes);
+    std::vector<std::wstring> names = SplitNames(g_cfg.procs);
     if (names.empty()) names = SplitNames(kDefaultProcess);
     for (auto& n : names) {
         if (LowerW(FileNameOf(n)) == fn) return true;
@@ -1216,7 +1039,7 @@ static bool SendAltEvent(bool down) {
 
 static LRESULT CALLBACK AltHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
     if (nCode == HC_ACTION) {
-        if (!g_cfg.alt_enabled || !g_altGameRunning) {
+        if (!g_cfg.altEnabled || !g_cfg.masterEnabled || !g_altGameRunning) {
             g_altDown = false;
             g_altComboUsed = false;
             g_altPendingAt = 0;
@@ -1237,7 +1060,7 @@ static LRESULT CALLBACK AltHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
                     g_altDown = false;
                     if (g_altComboUsed) {
                         g_altComboUsed = false;
-                        g_altPendingAt = GetTickCount64() + (ULONGLONG)g_cfg.alt_delay_ms;
+                        g_altPendingAt = GetTickCount64() + (ULONGLONG)g_cfg.altDelayMs;
                         g_altWaitSince = 0;
                         g_altIdleSince = 0;
                     }
@@ -1272,8 +1095,8 @@ static bool ParseDelaySeconds(const wchar_t* text, int& msOut) {
 }
 
 static void ApplyDelayMs(int ms) {
-    if (ms == g_cfg.alt_delay_ms) return;
-    g_cfg.alt_delay_ms = ms;
+    if (ms == g_cfg.altDelayMs) return;
+    g_cfg.altDelayMs = ms;
     SaveConfig();
     wchar_t d[32], lg[96];
     FormatDelaySec(ms, d);
@@ -1297,7 +1120,7 @@ static void OnAltDelayKillFocus() {
     int ms = 0;
     if (ParseDelaySeconds(buf, ms)) ApplyDelayMs(ms);
     wchar_t d[32];
-    FormatDelaySec(g_cfg.alt_delay_ms, d);
+    FormatDelaySec(g_cfg.altDelayMs, d);
     SetWindowTextW(g_hAltDelay, d);
 }
 
@@ -1308,9 +1131,16 @@ static void UpdateAltCountLabel() {
     SetWindowTextW(g_hAltCount, buf);
 }
 
+// Alt 防卡的 10ms 定时器按需启停：功能关着的时候不让 UI 线程每秒白醒 100 次
+static void ApplyAltTimer() {
+    if (!g_hwnd) return;
+    if (g_cfg.altEnabled && g_altHook) SetTimer(g_hwnd, TIMER_ALT, 10, nullptr);
+    else KillTimer(g_hwnd, TIMER_ALT);
+}
 static void ApplyAltEnabled(bool v) {
-    if (g_cfg.alt_enabled == v) return;
-    g_cfg.alt_enabled = v;
+    if (g_cfg.altEnabled == v) return;
+    g_cfg.altEnabled = v;
+    ApplyAltTimer();
     g_altPendingAt = 0;
     g_altDown = false;
     g_altComboUsed = false;
@@ -1318,7 +1148,7 @@ static void ApplyAltEnabled(bool v) {
     g_altIdleSince = 0;
     if (!v && g_altTapUpAt) { g_altTapUpAt = 0; SendAltEvent(false); }
     SaveConfig();
-    if (g_hChkAlt) SendMessageW(g_hChkAlt, BM_SETCHECK, v ? BST_CHECKED : BST_UNCHECKED, 0);
+    ChkSet(g_hChkAlt, v);
     Log(v ? L"已启用 Alt 防卡。" : L"已停用 Alt 防卡。");
 }
 
@@ -1328,7 +1158,7 @@ static void ApplyAltEnabled(bool v) {
 static void AltTick() {
     ULONGLONG now = GetTickCount64();
     if (g_altPendingAt && now >= g_altPendingAt) {
-        if (!g_cfg.alt_enabled || !g_altGameRunning || g_altDown ||
+        if (!g_cfg.altEnabled || !g_cfg.masterEnabled || !g_altGameRunning || g_altDown ||
             (GetAsyncKeyState(VK_MENU) & 0x8000) != 0) {
             // Alt 又被按下 / 功能关闭 / 游戏退出：放弃本轮
             g_altPendingAt = 0;
@@ -1353,7 +1183,7 @@ static void AltTick() {
                 g_altWaitSince = 0;
                 g_altIdleSince = 0;
                 bool ok;
-                if (g_cfg.alt_mode == 2) {
+                if (g_cfg.altMode == 2) {
                     ok = SendAltEvent(true);
                     g_altTapUpAt = now + 30;
                 } else {
@@ -1433,7 +1263,7 @@ static void SetStatus(const std::wstring& text, COLORREF color) {
 static DWORD WINAPI DetectThreadProc(LPVOID) {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     std::wstring* res = new std::wstring();
-    try { *res = GameDetector::Detect(g_cfg.game_exe); } catch (...) {}
+    try { *res = GameDetector::Detect(g_cfg.gameExe); } catch (...) {}
     CoUninitialize();
     PostMessageW(g_hwnd, WM_APP_DETECT_DONE, 0, (LPARAM)res);
     return 0;
@@ -1444,14 +1274,29 @@ static void OnDetectFinished(const std::wstring& exe) {
     EnableWindow(g_hBtnDetect, TRUE);
     SetWindowTextW(g_hBtnDetect, L"自动检测并应用");
     if (!exe.empty() && PathExists(exe)) {
-        bool changed = LowerW(g_cfg.game_exe) != LowerW(exe);
-        g_cfg.game_exe = exe;
-        g_cfg.game_dir = DirNameOf(exe);
-        g_cfg.processes = FileNameOf(exe);
+        bool changed = LowerW(g_cfg.gameExe) != LowerW(exe);
+        g_cfg.gameExe = exe;
+        g_cfg.gameDir = DirNameOf(exe);
+        g_cfg.procs = FileNameOf(exe);
         SaveConfig();
         g_lastFailAttempt = 0;
         UpdateGameLabel();
         Log(L"检测到游戏主程序：" + exe + (changed ? L"（已应用）" : L"（已是最新）"));
+        // 检测后统一校验：安装目录 / 主程序 / 进程名 是否都对得上，三个模块共用这一份结果
+        {
+            std::wstring dir = g_cfg.gameDir, name = FileNameOf(exe);
+            bool dirOk = IsDir(dir), exeOk = PathExists(exe);
+            std::vector<std::wstring> pn = SplitNames(g_cfg.procs);
+            bool nameOk = false;
+            for (auto& n : pn) if (LowerW(FileNameOf(n)) == LowerW(name)) nameOk = true;
+            bool running = IsGameRunning();
+            Log(L"检测校验：安装目录 " + dir + (dirOk ? L" ✓" : L" ✗不存在") +
+                L"；主程序 " + (exeOk ? L" ✓" : L" ✗不存在") +
+                L"；进程名 " + g_cfg.procs + (nameOk ? L" ✓(语音/Alt防卡/分辨率共用)" : L" ✗未同步") +
+                L"；游戏当前" + (running ? L"运行中" : L"未运行"));
+            if (!dirOk || !exeOk || !nameOk)
+                Log(L"提示：检测结果不完整，可启动一次游戏后重新点「自动检测并应用」。");
+        }
     } else {
         SetStatus(L"未检测到游戏位置（不影响按进程名自动切换）", RGB(200, 110, 0));
         Log(L"未检测到三角洲：可先启动一次游戏再点「自动检测并应用」；不检测也能按进程名自动识别。");
@@ -1510,11 +1355,12 @@ static void OnTestClick() {
     EnableWindow(g_hBtnTest, FALSE);
     std::wostringstream st;
     st << L"测试中：已切到 " << g_cfg.width << L"\u00D7" << g_cfg.height << L"@" << g_cfg.hz << L"，3 秒后自动恢复";
-    SetStatus(st.str(), RGB(40, 90, 200));
+    SetStatus(st.str(), RGB(45, 110, 220));
     std::wostringstream lg;
     lg << L"测试：" << cw << L"\u00D7" << ch << L"@" << cz << L" \u2192 " << g_cfg.width << L"\u00D7" << g_cfg.height << L"@" << g_cfg.hz << L"，3 秒后恢复";
     Log(lg.str());
     EnsureOnScreen();
+    UpdateCurrentLabel();
     SetTimer(g_hwnd, TIMER_TEST, 3000, nullptr);
 }
 
@@ -1723,8 +1569,18 @@ static void DoCleanupAndExit() {
     if (g_hwnd) { KillTimer(g_hwnd, TIMER_TICK); KillTimer(g_hwnd, TIMER_ALT); }
     RemoveTray();
 
-    // 4) 删除配置和日志目录 %APPDATA%\DeltaGameHelper
-    DeleteDirRecursive(ConfigDir());
+    // 4) 只删本程序自己的配置文件与日志（白名单），绝不递归删程序目录：
+    //    程序目录里还有 model\ 与 *.dll，而且用户可能把 exe 放在桌面等自己的目录里
+    DeleteFileW((g_exeDir + L"\\config.ini").c_str());
+    DeleteFileW(g_logFilePath.c_str());
+    DeleteFileW((g_exeDir + L"\\helper.old.log").c_str());
+    DeleteFileW((g_exeDir + L"\\vfa.selftest.txt").c_str());
+    // 旧版「三角洲游戏助手」留下的 %APPDATA%\DeltaGameHelper 配置目录（只删这个固定子目录）
+    wchar_t appdata[MAX_PATH];
+    if (SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, appdata) == S_OK) {
+        std::wstring oldDir = std::wstring(appdata) + L"\\DeltaGameHelper";
+        if (PathExists(oldDir) && IsDir(oldDir)) DeleteDirRecursive(oldDir);
+    }
 
     // 5) 自己退出后由 cmd 删除本 exe（正在运行的 exe 不能直接删）
     wchar_t exe[MAX_PATH * 2];
@@ -1749,9 +1605,11 @@ static void OnCleanupClick() {
     int r = MessageBoxW(g_hwnd,
         L"确定要清除残留、删除本应用并退出吗？\n\n"
         L"· 删除本程序 exe（当前运行的这一个）\n"
-        L"· 删除配置和日志目录：%APPDATA%\\DeltaGameHelper\n"
-        L"· 删除开机自启项：DeltaGameHelper\n"
+        L"· 删除配置文件 config.ini 与日志 helper.log / helper.old.log\n"
+        L"· 删除开机自启项\n"
         L"· 正在使用游戏分辨率的话会先恢复\n\n"
+        L"注意：model\\ 里的语音模型和 *.dll 运行库不会删除（避免误删同目录其它文件），\n"
+        L"需要彻底清理请手动删除整个程序文件夹。\n\n"
         L"此操作不可恢复，确定继续吗？",
         kAppTitle, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
     if (r != IDYES) return;
@@ -1800,12 +1658,22 @@ static void RemoveTray() {
     g_trayAdded = false;
 }
 
+// 真正退出：停表、恢复分辨率、去托盘、销毁窗口
+static void QuitApp() {
+    g_exiting = true;
+    if (g_hwnd) { KillTimer(g_hwnd, TIMER_TICK); KillTimer(g_hwnd, TIMER_ALT); }
+    if (g_testMode) { g_testMode = false; ApplyMode(g_testW, g_testH, g_testHz); }
+    if (g_switched) RestoreNormal(L"程序退出");
+    RemoveTray();
+    if (g_hReward) { DestroyWindow(g_hReward); g_hReward = nullptr; }
+    if (g_hwnd) DestroyWindow(g_hwnd);
+}
 static void ShowTrayMenu() {
     HMENU m = CreatePopupMenu();
     if (!m) return;
     AppendMenuW(m, MF_STRING, IDM_TRAY_OPEN, L"打开主界面");
-    AppendMenuW(m, MF_STRING | (g_cfg.enabled ? MF_CHECKED : 0), IDM_TRAY_ENABLE, L"启用分辨率自动切换");
-    AppendMenuW(m, MF_STRING | (g_cfg.alt_enabled ? MF_CHECKED : 0), IDM_TRAY_ALT, L"启用 Alt 防卡");
+    AppendMenuW(m, MF_STRING | (g_cfg.resEnabled ? MF_CHECKED : 0), IDM_TRAY_ENABLE, L"启用分辨率自动切换");
+    AppendMenuW(m, MF_STRING | (g_cfg.altEnabled ? MF_CHECKED : 0), IDM_TRAY_ALT, L"启用 Alt 防卡");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, IDM_TRAY_EXIT, L"退出（恢复分辨率）");
     POINT pt;
@@ -1815,17 +1683,9 @@ static void ShowTrayMenu() {
     PostMessageW(g_hwnd, WM_NULL, 0, 0);
     DestroyMenu(m);
     if (cmd == IDM_TRAY_OPEN) ShowMain();
-    else if (cmd == IDM_TRAY_ENABLE) ApplyEnabled(!g_cfg.enabled);
-    else if (cmd == IDM_TRAY_ALT) ApplyAltEnabled(!g_cfg.alt_enabled);
-    else if (cmd == IDM_TRAY_EXIT) {
-        g_exiting = true;
-        if (g_hwnd) { KillTimer(g_hwnd, TIMER_TICK); KillTimer(g_hwnd, TIMER_ALT); }
-        if (g_testMode) { g_testMode = false; ApplyMode(g_testW, g_testH, g_testHz); }
-        if (g_switched) RestoreNormal(L"程序退出");
-        RemoveTray();
-        if (g_hReward) { DestroyWindow(g_hReward); g_hReward = nullptr; }
-        if (g_hwnd) DestroyWindow(g_hwnd);
-    }
+    else if (cmd == IDM_TRAY_ENABLE) ApplyEnabled(!g_cfg.resEnabled);
+    else if (cmd == IDM_TRAY_ALT) ApplyAltEnabled(!g_cfg.altEnabled);
+    else if (cmd == IDM_TRAY_EXIT) { ApplyUiToConfig(); SaveConfig(); QuitApp(); }   // 退出前先把界面上没保存的改动写盘
 }
 
 // ------------------------------------------------------------ 界面构建
@@ -1836,232 +1696,6 @@ static HWND MkCtl(const wchar_t* cls, const std::wstring& text, DWORD style, DWO
     return c;
 }
 
-static void BuildUi() {
-    // 标题区
-    MkCtl(L"STATIC", kAppTitle, SS_LEFT, 0, 20, 8, 260, 34, IDC_TITLE, g_fontTitle);
-    MkCtl(L"STATIC", kVersion, SS_RIGHT, 0, 592, 18, 34, 16, IDC_VER, g_fontSmall);
-
-    std::wstring linkText = std::wstring(L"<a href=\"") + kDouyinUrl + L"\">作者：" + kAuthor + L"</a>";
-    g_hLink = MkCtl(L"SysLink", linkText, WS_TABSTOP, 0, 232, 16, 80, 22, IDC_LINK, g_font);
-
-    MkCtl(L"BUTTON", L"打赏作者", WS_TABSTOP | BS_PUSHBUTTON, 0, 466, 12, 120, 30, IDC_BTN_REWARD, g_font);
-
-    // 开机自启放在“打赏作者”按钮下面（右上角）
-    g_hChkAutoStart = MkCtl(L"BUTTON", L"开机自动启动", WS_TABSTOP | BS_AUTOCHECKBOX, 0, 466, 46, 154, 22, IDC_CHK_AUTOSTART, g_font);
-    SendMessageW(g_hChkAutoStart, BM_SETCHECK, IsAutoStart() ? BST_CHECKED : BST_UNCHECKED, 0);
-
-    MkCtl(L"STATIC", L"两个功能各自独立开关：① 分辨率自动切换  ② Alt 防卡", SS_LEFT, 0, 22, 48, 420, 20, IDC_DESC, g_font);
-
-    g_hChkEnable = MkCtl(L"BUTTON", L"① 分辨率自动切换（取消勾选 = 不生效，并立即恢复原分辨率）", WS_TABSTOP | BS_AUTOCHECKBOX, 0, 22, 74, 560, 22, IDC_CHK_ENABLE, g_font);
-    SendMessageW(g_hChkEnable, BM_SETCHECK, g_cfg.enabled ? BST_CHECKED : BST_UNCHECKED, 0);
-
-    // 分辨率分组
-    MkCtl(L"BUTTON", L"游戏运行时使用的分辨率", BS_GROUPBOX, 0, 20, 100, 600, 76, IDC_GRP_DISPLAY, g_font);
-    MkCtl(L"STATIC", L"分辨率", SS_LEFT, 0, 34, 132, 52, 20, IDC_LBL_RES, g_font);
-    g_hComboRes = MkCtl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 86, 126, 170, 200, IDC_COMBO_RES, g_font);
-    MkCtl(L"STATIC", L"刷新率", SS_LEFT, 0, 268, 132, 52, 20, IDC_LBL_HZ, g_font);
-    g_hComboHz = MkCtl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 322, 126, 80, 200, IDC_COMBO_HZ, g_font);
-    MkCtl(L"STATIC", L"Hz", SS_LEFT, 0, 406, 132, 24, 20, IDC_LBL_HZUNIT, g_font);
-    g_hCur = MkCtl(L"STATIC", L"当前：-", SS_RIGHT | SS_CENTERIMAGE, 0, 430, 130, 178, 22, IDC_CUR, g_font);
-
-    // 退出游戏后使用的分辨率分组
-    MkCtl(L"BUTTON", L"退出游戏后使用的分辨率", BS_GROUPBOX, 0, 20, 180, 600, 88, IDC_GRP_RES2, g_font);
-    g_hChkRes2 = MkCtl(L"BUTTON", L"退出游戏后固定使用下面的分辨率（不勾选 = 恢复进入游戏前的分辨率）", WS_TABSTOP | BS_AUTOCHECKBOX, 0, 34, 200, 566, 20, IDC_CHK_RES2, g_font);
-    SendMessageW(g_hChkRes2, BM_SETCHECK, g_cfg.after_fixed ? BST_CHECKED : BST_UNCHECKED, 0);
-    MkCtl(L"STATIC", L"分辨率", SS_LEFT, 0, 34, 232, 52, 20, 0, g_font);
-    g_hComboRes2 = MkCtl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 86, 226, 170, 200, IDC_COMBO_RES2, g_font);
-    MkCtl(L"STATIC", L"刷新率", SS_LEFT, 0, 268, 232, 52, 20, 0, g_font);
-    g_hComboHz2 = MkCtl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 322, 226, 80, 200, IDC_COMBO_HZ2, g_font);
-    MkCtl(L"STATIC", L"Hz", SS_LEFT, 0, 406, 232, 24, 20, 0, g_font);
-    EnableWindow(g_hComboRes2, g_cfg.after_fixed ? TRUE : FALSE);
-    EnableWindow(g_hComboHz2, g_cfg.after_fixed ? TRUE : FALSE);
-
-    // 游戏位置分组
-    MkCtl(L"BUTTON", L"游戏位置（自动检测，换电脑也能用）", BS_GROUPBOX, 0, 20, 272, 600, 68, IDC_GRP_GAME, g_font);
-    g_hGameLabel = MkCtl(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS | SS_CENTERIMAGE, 0, 34, 302, 445, 22, IDC_GAME_LABEL, g_font);
-    g_hBtnDetect = MkCtl(L"BUTTON", L"自动检测并应用", WS_TABSTOP | BS_PUSHBUTTON, 0, 488, 291, 122, 30, IDC_BTN_DETECT, g_font);
-
-    g_hStatus = MkCtl(L"STATIC", L"状态：正在初始化…", SS_LEFT, 0, 22, 346, 596, 22, IDC_STATUS, g_fontBold);
-
-    // Alt 防卡分组
-    MkCtl(L"BUTTON", L"② Alt 防卡（按住 Alt 再按任意键后，游戏把 Alt 判成一直按住 → 自动补一次 Alt 松开）", BS_GROUPBOX, 0, 20, 374, 600, 98, IDC_GRP_ALT, g_font);
-    g_hChkAlt = MkCtl(L"BUTTON", L"启用 Alt 防卡（只在游戏运行时生效）", WS_TABSTOP | BS_AUTOCHECKBOX, 0, 34, 394, 320, 22, IDC_CHK_ALT, g_font);
-    SendMessageW(g_hChkAlt, BM_SETCHECK, g_cfg.alt_enabled ? BST_CHECKED : BST_UNCHECKED, 0);
-    MkCtl(L"STATIC", L"补发延迟", SS_LEFT, 0, 358, 396, 54, 20, 0, g_font);
-    g_hAltDelay = MkCtl(L"EDIT", L"", WS_BORDER | ES_CENTER | ES_AUTOHSCROLL, 0, 416, 392, 46, 22, IDC_EDIT_ALT_DELAY, g_font);
-    MkCtl(L"STATIC", L"秒（可填小数 0.02~5）", SS_LEFT, 0, 466, 396, 140, 20, 0, g_fontSmall);
-    {
-        wchar_t d[32];
-        FormatDelaySec(g_cfg.alt_delay_ms, d);
-        SetWindowTextW(g_hAltDelay, d);
-    }
-    g_hAltCount = MkCtl(L"STATIC", L"已帮你复位 Alt：0 次", SS_LEFT, 0, 34, 420, 300, 22, IDC_ALT_COUNT, g_fontBold);
-    MkCtl(L"STATIC", L"松开 Alt 后按上面设定的秒数补一次左 Alt 松开（补发前再按 Alt 会取消这次补发）", SS_LEFT, 0, 34, 448, 570, 18, IDC_ALT_DESC, g_fontSmall);
-
-    g_hLog = MkCtl(L"EDIT", L"", WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_NOHIDESEL, WS_EX_CLIENTEDGE, 22, 480, 596, 168, IDC_LOG, g_fontLog);
-
-    g_hBtnTest = MkCtl(L"BUTTON", L"试一下（切 3 秒后恢复）", WS_TABSTOP | BS_PUSHBUTTON, 0, 22, 658, 200, 32, IDC_BTN_TEST, g_font);
-    MkCtl(L"STATIC", L"关闭窗口只最小化到托盘", SS_LEFT, 0, 236, 666, 180, 18, IDC_HINT, g_fontSmall);
-    MkCtl(L"BUTTON", L"清除残留退出并删除应用", WS_TABSTOP | BS_PUSHBUTTON, 0, 426, 658, 190, 32, IDC_BTN_CLEANUP, g_font);
-
-    // tooltip
-    g_hTip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
-        CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, g_hwnd, nullptr, g_hInst, nullptr);
-    if (g_hTip) {
-        TOOLINFOW ti{};
-        ti.cbSize = sizeof(ti);
-        ti.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
-        ti.hwnd = g_hwnd;
-        ti.uId = (UINT_PTR)g_hGameLabel;
-        ti.lpszText = (LPWSTR)L"";
-        SendMessageW(g_hTip, TTM_ADDTOOLW, 0, (LPARAM)&ti);
-    }
-}
-
-// ------------------------------------------------------------ 窗口过程
-static void OpenUrl(const wchar_t* url) {
-    ShellExecuteW(nullptr, L"open", url, nullptr, nullptr, SW_SHOWNORMAL);
-}
-
-static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    switch (msg) {
-        case WM_CREATE: {
-            g_hwnd = hwnd;
-            BuildUi();
-            LoadModes();
-            UpdateGameLabel();
-            UpdateCurrentLabel();
-            if (g_cfg.enabled) SetStatus(L"已启用 · 等待三角洲启动…", RGB(90, 100, 110));
-            else SetStatus(L"已停用 · 不会自动改分辨率", RGB(150, 150, 150));
-            return 0;
-        }
-        case WM_COMMAND: {
-            int id = LOWORD(wParam);
-            int code = HIWORD(wParam);
-            if (id == IDC_CHK_ENABLE && code == BN_CLICKED) {
-                bool v = SendMessageW(g_hChkEnable, BM_GETCHECK, 0, 0) == BST_CHECKED;
-                ApplyEnabled(v);
-            } else if (id == IDC_CHK_AUTOSTART && code == BN_CLICKED) {
-                bool v = SendMessageW(g_hChkAutoStart, BM_GETCHECK, 0, 0) == BST_CHECKED;
-                SetAutoStart(v);
-                Log(v ? L"已开启开机自动启动。" : L"已关闭开机自动启动。");
-            } else if (id == IDC_CHK_ALT && code == BN_CLICKED) {
-                bool v = SendMessageW(g_hChkAlt, BM_GETCHECK, 0, 0) == BST_CHECKED;
-                ApplyAltEnabled(v);
-            } else if (id == IDC_EDIT_ALT_DELAY && code == EN_CHANGE) {
-                OnAltDelayChanged();
-            } else if (id == IDC_EDIT_ALT_DELAY && code == EN_KILLFOCUS) {
-                OnAltDelayKillFocus();
-            } else if (id == IDC_BTN_DETECT && code == BN_CLICKED) {
-                StartDetect();
-            } else if (id == IDC_BTN_TEST && code == BN_CLICKED) {
-                OnTestClick();
-            } else if (id == IDC_BTN_CLEANUP && code == BN_CLICKED) {
-                OnCleanupClick();
-            } else if (id == IDC_BTN_REWARD && code == BN_CLICKED) {
-                ShowReward();
-            } else if (id == IDC_COMBO_RES && code == CBN_SELCHANGE) {
-                OnResolutionChanged();
-            } else if (id == IDC_COMBO_HZ && code == CBN_SELCHANGE) {
-                OnHzChanged();
-            } else if (id == IDC_CHK_RES2 && code == BN_CLICKED) {
-                bool v = SendMessageW(g_hChkRes2, BM_GETCHECK, 0, 0) == BST_CHECKED;
-                g_cfg.after_fixed = v;
-                SaveConfig();
-                EnableWindow(g_hComboRes2, v ? TRUE : FALSE);
-                EnableWindow(g_hComboHz2, v ? TRUE : FALSE);
-                Log(v ? L"退出游戏后将固定使用所设分辨率。" : L"退出游戏后恢复进入游戏前的分辨率。");
-            } else if (id == IDC_COMBO_RES2 && code == CBN_SELCHANGE) {
-                OnAfterResChanged();
-            } else if (id == IDC_COMBO_HZ2 && code == CBN_SELCHANGE) {
-                OnAfterHzChanged();
-            }
-            return 0;
-        }
-        case WM_NOTIFY: {
-            NMHDR* nh = (NMHDR*)lParam;
-            if (nh && nh->hwndFrom == g_hLink && (nh->code == NM_CLICK || nh->code == NM_RETURN)) {
-                OpenUrl(kDouyinUrl);
-                return 0;
-            }
-            break;
-        }
-        case WM_CTLCOLORSTATIC: {
-            HDC hdc = (HDC)wParam;
-            int id = GetDlgCtrlID((HWND)lParam);
-            if (id == IDC_LOG) {
-                SetBkColor(hdc, RGB(255, 255, 255));
-                SetTextColor(hdc, RGB(30, 35, 45));
-                return (LRESULT)g_whiteBrush;
-            }
-            COLORREF tc = RGB(60, 70, 90);
-            switch (id) {
-                case IDC_TITLE: tc = RGB(24, 34, 60); break;
-                case IDC_DESC: tc = RGB(100, 110, 125); break;
-                case IDC_VER: tc = RGB(150, 160, 170); break;
-                case IDC_HINT: tc = RGB(130, 140, 150); break;
-                case IDC_CUR: tc = RGB(110, 120, 135); break;
-                case IDC_GAME_LABEL: tc = g_gameLabelColor; break;
-                case IDC_STATUS: tc = g_statusColor; break;
-                case IDC_LINK: tc = RGB(45, 110, 220); break;
-                case IDC_ALT_COUNT: tc = RGB(24, 34, 60); break;
-                case IDC_ALT_DESC: tc = RGB(130, 140, 150); break;
-            }
-            SetTextColor(hdc, tc);
-            SetBkColor(hdc, g_bgColor);
-            SetBkMode(hdc, TRANSPARENT);
-            return (LRESULT)g_bgBrush;
-        }
-        case WM_CTLCOLORBTN: {
-            HDC hdc = (HDC)wParam;
-            SetBkColor(hdc, g_bgColor);
-            return (LRESULT)g_bgBrush;
-        }
-        case WM_CTLCOLOREDIT: {
-            HDC hdc = (HDC)wParam;
-            SetBkColor(hdc, RGB(255, 255, 255));
-            SetTextColor(hdc, RGB(30, 35, 45));
-            return (LRESULT)g_whiteBrush;
-        }
-        case WM_TIMER: {
-            if (wParam == TIMER_TICK) {
-                if (g_pendingDetect) { g_pendingDetect = false; StartDetect(); }
-                Tick();
-            } else if (wParam == TIMER_TEST) {
-                OnTestDone();
-            } else if (wParam == TIMER_ALT) {
-                AltTick();
-            }
-            return 0;
-        }
-        case WM_APP_DETECT_DONE: {
-            std::wstring* p = (std::wstring*)lParam;
-            if (p) { std::wstring exe = *p; delete p; OnDetectFinished(exe); }
-            return 0;
-        }
-        case WM_APP_TRAY: {
-            int ev = (int)lParam;
-            if (ev == WM_LBUTTONDBLCLK) ShowMain();
-            else if (ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU) ShowTrayMenu();
-            return 0;
-        }
-        case WM_CLOSE: {
-            if (g_exiting) break;
-            ShowWindow(hwnd, SW_HIDE);
-            if (!g_trayHintShown) {
-                g_trayHintShown = true;
-                Balloon(kAppTitle, L"已最小化到托盘，右键托盘图标可退出。");
-            }
-            return 0;
-        }
-        case WM_DESTROY:
-            PostQuitMessage(0);
-            return 0;
-    }
-    return DefWindowProcW(hwnd, msg, wParam, lParam);
-}
-
-// ------------------------------------------------------------ 入口
 static HFONT MakeFont(int pt, int weight, bool underline = false) {
     return CreateFontW(-MulDiv(pt, g_dpi, 72), 0, 0, 0, weight, FALSE, underline, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
@@ -2073,15 +1707,15 @@ static HFONT MakeFont(int pt, int weight, bool underline = false) {
 // 直接切回；成功后清掉 switched。给“恢复分辨率.bat”应急用。
 static int CliRestore(bool quiet) {
     LoadConfig();
-    if (!g_cfg.switched || g_cfg.normal_w < 640 || g_cfg.normal_h < 480) {
+    if (!g_cfg.switched || g_cfg.normalW < 640 || g_cfg.normalH < 480) {
         Log(L"命令行 --restore：没有“已切换未恢复”的记录，无需恢复。");
         if (!quiet)
             MessageBoxW(nullptr, L"没有找到“已切换但未恢复”的分辨率记录，无需恢复。\n\n如果当前分辨率不对，请在 Windows 设置 → 系统 → 显示 里改回。", kAppTitle, MB_OK | MB_ICONINFORMATION);
         return 0;
     }
-    int tw = g_cfg.normal_w, th = g_cfg.normal_h, tz = g_cfg.normal_hz;
-    if (g_cfg.after_fixed && g_cfg.after_w >= 640 && g_cfg.after_h >= 480) {
-        tw = g_cfg.after_w; th = g_cfg.after_h; tz = g_cfg.after_hz;
+    int tw = g_cfg.normalW, th = g_cfg.normalH, tz = g_cfg.normalHz;
+    if (g_cfg.afterFixed && g_cfg.afterW >= 640 && g_cfg.afterH >= 480) {
+        tw = g_cfg.afterW; th = g_cfg.afterH; tz = g_cfg.afterHz;
     }
     int r = ApplyMode(tw, th, tz);
     std::wostringstream ss;
@@ -2090,7 +1724,7 @@ static int CliRestore(bool quiet) {
         ss << L"已恢复 " << tw << L"\u00D7" << th << L"@" << tz;
         Log(ss.str());
         g_cfg.switched = false;
-        g_cfg.normal_w = g_cfg.normal_h = g_cfg.normal_hz = 0;
+        g_cfg.normalW = g_cfg.normalH = g_cfg.normalHz = 0;
         SaveConfig();
         if (!quiet) {
             std::wostringstream msg;
@@ -2107,138 +1741,4 @@ static int CliRestore(bool quiet) {
         MessageBoxW(nullptr, msg.str().c_str(), kAppTitle, MB_OK | MB_ICONWARNING);
     }
     return 1;
-}
-
-int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
-    g_hInst = hInstance;
-
-    g_logFilePath = ConfigDir() + L"\\app.log";
-
-    // 日志超过 2MB 时轮转到 app.old.log，避免长期使用无限增长
-    {
-        WIN32_FILE_ATTRIBUTE_DATA fad{};
-        if (GetFileAttributesExW(g_logFilePath.c_str(), GetFileExInfoStandard, &fad) &&
-            fad.nFileSizeHigh == 0 && fad.nFileSizeLow > 2 * 1024 * 1024) {
-            std::wstring oldLog = ConfigDir() + L"\\app.old.log";
-            MoveFileExW(g_logFilePath.c_str(), oldLog.c_str(), MOVEFILE_REPLACE_EXISTING);
-        }
-    }
-
-    // 应急恢复：放在单实例检查之前，助手已经在运行时也能用
-    if (wcsstr(GetCommandLineW(), L"--restore") != nullptr) {
-        return CliRestore(wcsstr(GetCommandLineW(), L"--quiet") != nullptr);
-    }
-
-    // 单实例
-    HANDLE mutex = CreateMutexW(nullptr, TRUE, L"DeltaGameHelper_SingleInstance_Mutex");
-    if (mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
-        MessageBoxW(nullptr, L"三角洲游戏助手已经在运行中（看屏幕右下角托盘图标）。", kAppTitle, MB_OK | MB_ICONINFORMATION);
-        return 0;
-    }
-
-    bool minimized = wcsstr(GetCommandLineW(), L"--minimized") != nullptr;
-
-    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    INITCOMMONCONTROLSEX icc{};
-    icc.dwSize = sizeof(icc);
-    icc.dwICC = ICC_STANDARD_CLASSES | ICC_LINK_CLASS;
-    InitCommonControlsEx(&icc);
-
-    Gdiplus::GdiplusStartupInput gsi;
-    ULONG_PTR gdiToken = 0;
-    Gdiplus::GdiplusStartup(&gdiToken, &gsi, nullptr);
-
-    SetProcessDPIAware();
-    HDC dc = GetDC(nullptr);
-    g_dpi = GetDeviceCaps(dc, LOGPIXELSX);
-    ReleaseDC(nullptr, dc);
-    if (g_dpi <= 0) g_dpi = 96;
-
-    g_bgBrush = CreateSolidBrush(g_bgColor);
-    g_whiteBrush = CreateSolidBrush(RGB(255, 255, 255));
-    g_font = MakeFont(9, FW_NORMAL);
-    g_fontBold = MakeFont(9, FW_BOLD);
-    g_fontTitle = MakeFont(16, FW_BOLD);
-    g_fontSmall = MakeFont(8, FW_NORMAL);
-    g_fontLog = MakeFont(9, FW_NORMAL);
-    g_fontRewardTitle = MakeFont(14, FW_BOLD);
-
-    g_iconBig = (HICON)LoadImageW(hInstance, MAKEINTRESOURCEW(101), IMAGE_ICON, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), 0);
-    g_iconSmall = (HICON)LoadImageW(hInstance, MAKEINTRESOURCEW(101), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
-
-    LoadConfig();
-    if (g_cfg.switched && g_cfg.normal_w > 0 && g_cfg.normal_h > 0) {
-        g_switched = true;
-        g_normalValid = true;
-        g_normalW = g_cfg.normal_w;
-        g_normalH = g_cfg.normal_h;
-        g_normalHz = g_cfg.normal_hz;
-    }
-
-    WNDCLASSEXW wc{};
-    wc.cbSize = sizeof(wc);
-    wc.style = CS_HREDRAW | CS_VREDRAW;
-    wc.lpfnWndProc = WndProc;
-    wc.hInstance = hInstance;
-    wc.hIcon = g_iconBig;
-    wc.hIconSm = g_iconSmall;
-    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = g_bgBrush;
-    wc.lpszClassName = L"DeltaGameHelperMain";
-    if (!RegisterClassExW(&wc)) return 1;
-
-    WNDCLASSEXW wc2{};
-    wc2.cbSize = sizeof(wc2);
-    wc2.style = CS_HREDRAW | CS_VREDRAW;
-    wc2.lpfnWndProc = RewardWndProc;
-    wc2.hInstance = hInstance;
-    wc2.hIcon = g_iconBig;
-    wc2.hIconSm = g_iconSmall;
-    wc2.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc2.hbrBackground = g_whiteBrush;
-    wc2.lpszClassName = L"DeltaGameHelperRewardWnd";
-    RegisterClassExW(&wc2);
-
-    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT rc = { 0, 0, S(640), S(714) };
-    AdjustWindowRectEx(&rc, style, FALSE, 0);
-    int ww = rc.right - rc.left, wh = rc.bottom - rc.top;
-    int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
-    HWND hwnd = CreateWindowExW(0, L"DeltaGameHelperMain", kAppTitle, style,
-        (sw - ww) / 2, (sh - wh) / 2, ww, wh, nullptr, nullptr, hInstance, nullptr);
-    if (!hwnd) return 1;
-
-    // 首次运行：不改任何默认勾选，不写开机自启；只自动检测一次游戏位置
-    SaveConfig();
-
-    if (g_cfg.game_exe.empty() || !PathExists(g_cfg.game_exe)) g_pendingDetect = true;
-
-    AddTray();
-    SetTimer(hwnd, TIMER_TICK, 500, nullptr);
-
-    ShowWindow(hwnd, minimized ? SW_HIDE : SW_SHOW);
-    UpdateWindow(hwnd);
-
-    Log(L"程序已启动。");
-
-    g_altHook = SetWindowsHookExW(WH_KEYBOARD_LL, AltHookProc, hInstance, 0);
-    if (!g_altHook) Log(L"Alt 防卡：键盘钩子安装失败，该功能不可用。");
-    SetTimer(hwnd, TIMER_ALT, 10, nullptr);
-    UpdateAltCountLabel();
-    if (OldResHelperRunning()) Log(L"提示：旧版三角洲分辨率助手也在运行；两个分辨率功能同时开时建议只留一个，Alt 防卡不受影响。");
-
-    MSG m;
-    while (GetMessageW(&m, nullptr, 0, 0) > 0) {
-        TranslateMessage(&m);
-        DispatchMessageW(&m);
-    }
-
-    if (g_altHook) { UnhookWindowsHookEx(g_altHook); g_altHook = nullptr; }
-    RemoveTray();
-    if (g_trayAdded == false) {
-        // 已删除
-    }
-    Gdiplus::GdiplusShutdown(gdiToken);
-    CoUninitialize();
-    return 0;
 }

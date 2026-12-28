@@ -1,0 +1,1334 @@
+// ============================================================ 界面（v2.1 游戏加加风格：深色 + 左侧导航 + 设置页）
+static std::vector<HWND> g_pageCtrls[4];
+static std::unordered_map<HWND, bool> g_chkState; // 自绘开关/单选的状态
+static void ChkSet(HWND h, bool on) { if (!h) return; g_chkState[h] = on; InvalidateRect(h, nullptr, TRUE); }
+static bool ChkGet(HWND h) { auto it = g_chkState.find(h); return it != g_chkState.end() && it->second; }
+static bool IsRadioId(int id) { return id == VIDC_RB_IMMEDIATE || id == VIDC_RB_CONFIRM || id == VIDC_RB_NEXT_ROUND || id == VIDC_RB_CDREPEAT; }
+static int g_page = 0;
+static int g_navHover = -1, g_topBtnHover = -1;
+static bool g_mouseTracking = false;
+static const COLORREF kClrSide = RGB(255, 255, 255);
+static const COLORREF kClrCardHover = RGB(233, 246, 239);
+static const COLORREF kClrEdit = RGB(246, 248, 251);
+static const COLORREF kClrNavText = RGB(98, 110, 124);
+
+static const wchar_t* kPageTitle[4] = { L"语音助手", L"Alt 防卡", L"分辨率自动切换", L"设置" };
+static const wchar_t* kPageSub[4] = {
+    L"说出口令 → 自动按键 · Vosk 离线识别，不联网",
+    L"按住 Alt 再按别的键后自动补发一次 Alt 松开，避免 Alt 卡住",
+    L"三角洲启动切到目标分辨率，退出自动恢复",
+    L"游戏位置 · 作者/打赏 · 开机自启动 · 版本信息"
+};
+static const wchar_t* kNavName[4] = { L"语音助手", L"Alt 防卡", L"分辨率切换", L"设置" };
+
+static const RECT kUiCard[4][4] = {
+    { { 192, 68, 904, 404 }, { 192, 412, 904, 608 }, { 0, 0, 0, 0 }, { 0, 0, 0, 0 } },
+    { { 192, 68, 904, 300 }, { 192, 310, 904, 420 }, { 0, 0, 0, 0 }, { 0, 0, 0, 0 } },
+    { { 192, 68, 904, 296 }, { 192, 306, 904, 486 }, { 0, 0, 0, 0 }, { 0, 0, 0, 0 } },
+    { { 192, 68, 904, 212 }, { 192, 222, 904, 330 }, { 192, 340, 904, 478 }, { 192, 488, 904, 610 } },
+};
+static const int kUiCardCount[4] = { 2, 2, 2, 4 };
+
+static RECT NavRect(int i) { RECT r = { 10, 88 + i * 46, 166, 88 + i * 46 + 38 }; return r; }
+static RECT MinBtnRect() { RECT r = { 848, 12, 878, 42 }; return r; }
+static RECT CloseBtnRect() { RECT r = { 884, 12, 914, 42 }; return r; }
+static bool PtIn(const RECT& r, POINT p) { return p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom; }
+static bool PtInS(const RECT& r, POINT p) {
+    RECT s = { S(r.left), S(r.top), S(r.right), S(r.bottom) };
+    return PtIn(s, p);
+}
+
+// ---- 暗色主题：Win10 未文档化的 uxtheme 接口（失败则控件保持系统外观，不影响功能）
+typedef int (WINAPI* PFN_SetPreferredAppMode)(int);
+typedef BOOL (WINAPI* PFN_AllowDarkModeForWindow)(HWND, BOOL);
+static PFN_SetPreferredAppMode g_pSetPreferredAppMode = nullptr;
+static PFN_AllowDarkModeForWindow g_pAllowDarkModeForWindow = nullptr;
+static void InitDarkApp() { /* 浅色主题：不启用系统暗色模式 */ }
+static void DarkCtl(HWND h) {
+    if (!h) return;
+    SetWindowTheme(h, L"Explorer", nullptr); // 统一走浅色资源管理器样式
+}
+
+// ---- 控件工具
+static std::wstring VGetText(HWND h) {
+    int n = GetWindowTextLengthW(h);
+    std::wstring s((size_t)n + 1, L'\0');
+    GetWindowTextW(h, &s[0], n + 1);
+    s.resize((size_t)n);
+    return s;
+}
+static void VSetText(HWND h, const std::wstring& s) { if (h) SetWindowTextW(h, s.c_str()); }
+
+static HWND MkP(int page, const wchar_t* cls, const std::wstring& text, DWORD style, int x, int y, int w, int h, int id, HFONT f) {
+    HWND c = MkCtl(cls, text, style, 0, x, y, w, h, id, f);
+    if (c) { DarkCtl(c); if (page >= 0) g_pageCtrls[page].push_back(c); }
+    return c;
+}
+static HWND MkLabel(int page, const std::wstring& t, int x, int y, int w, int h, HFONT f = g_font) {
+    return MkP(page, L"STATIC", t, SS_LEFT, x, y, w, h, IDC_LBL_GENERIC, f);
+}
+static HWND MkHint(int page, const std::wstring& t, int x, int y, int w, int h) {
+    return MkP(page, L"STATIC", t, SS_LEFT, x, y, w, h, IDC_HINT, g_fontSmall);
+}
+static HWND MkSec(int page, const std::wstring& t, int x, int y) {
+    return MkP(page, L"STATIC", t, SS_LEFT, x, y, 300, 24, IDC_SEC_TITLE, g_fontSection);
+}
+static HWND MkChk(int page, const std::wstring& t, int x, int y, int w, DWORD id, HFONT f = g_font) {
+    return MkP(page, L"BUTTON", t, WS_TABSTOP | BS_OWNERDRAW, x, y, w, 20, id, f);
+}
+static HWND MkRadio(int page, const std::wstring& t, int x, int y, int w, DWORD id, DWORD extra = 0, HFONT f = g_font) {
+    return MkP(page, L"BUTTON", t, WS_TABSTOP | BS_OWNERDRAW | (extra & WS_GROUP), x, y, w, 20, id, f);
+}
+static HWND MkBtn(int page, const std::wstring& t, int x, int y, int w, int id, HFONT f = g_font) {
+    return MkP(page, L"BUTTON", t, WS_TABSTOP | BS_PUSHBUTTON, x, y, w, 28, id, f);
+}
+static HWND MkEdit(int page, int x, int y, int w, int h, int id) {
+    return MkP(page, L"EDIT", L"", ES_AUTOHSCROLL | WS_BORDER, x, y, w, h, id, g_font);
+}
+static LRESULT CALLBACK ArrowProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(h, &ps);
+            RECT rc;
+            GetClientRect(h, &rc);
+            // 与下拉字段同底色（白），避免右侧出现一块灰方块
+            HBRUSH b = CreateSolidBrush(kClrCard);
+            FillRect(dc, &rc, b);
+            DeleteObject(b);
+            // 补字段右边那条 1px 边框（自绘白底会把系统画的右/下边盖掉）
+            {
+                HPEN bp = CreatePen(PS_SOLID, 1, kClrBorder);
+                HGDIOBJ opb = SelectObject(dc, bp);
+                MoveToEx(dc, rc.right - 1, rc.top, nullptr);
+                LineTo(dc, rc.right - 1, rc.bottom);
+                SelectObject(dc, opb);
+                DeleteObject(bp);
+            }
+            HWND cb = (HWND)GetWindowLongPtrW(h, GWLP_USERDATA);
+            bool dropped = cb && (SendMessageW(cb, CB_GETDROPPEDSTATE, 0, 0) != 0);
+            int cx = (rc.left + rc.right) / 2, cy = (rc.top + rc.bottom) / 2;
+            int hw = S(5), hh = S(3);
+            HPEN pen = CreatePen(PS_SOLID, S(2), dropped ? kClrAccent : kClrMuted);
+            HGDIOBJ op = SelectObject(dc, pen);
+            SetBkMode(dc, TRANSPARENT);
+            if (dropped) {
+                POINT pts[3] = { { cx - hw, cy + hh / 2 }, { cx, cy - hh }, { cx + hw, cy + hh / 2 } };
+                Polyline(dc, pts, 3);
+            } else {
+                POINT pts[3] = { { cx - hw, cy - hh / 2 }, { cx, cy + hh }, { cx + hw, cy - hh / 2 } };
+                Polyline(dc, pts, 3);
+            }
+            SelectObject(dc, op);
+            DeleteObject(pen);
+            EndPaint(h, &ps);
+            return 0;
+        }
+        case WM_LBUTTONDOWN: {
+            HWND cb = (HWND)GetWindowLongPtrW(h, GWLP_USERDATA);
+            if (cb) {
+                SetFocus(cb);
+                SendMessageW(cb, CB_SHOWDROPDOWN, TRUE, 0);
+            }
+            return 0;
+        }
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+static std::map<HWND, WNDPROC> s_comboOld;
+static LRESULT CALLBACK ComboProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    auto it = s_comboOld.find(h);
+    WNDPROC old = (it != s_comboOld.end()) ? it->second : nullptr;
+    if (msg == WM_PAINT) {
+        LRESULT r = old ? CallWindowProcW(old, h, msg, wp, lp) : DefWindowProcW(h, msg, wp, lp);
+        // 系统只画了字段的上/左两条边，右/下被自绘填充盖掉 → 这里补一个完整的 1px 矩形边框
+        HDC dc = GetDC(h);
+        if (dc) {
+            RECT rc;
+            GetClientRect(h, &rc);
+            HPEN pen = CreatePen(PS_SOLID, 1, kClrBorder);
+            HGDIOBJ op = SelectObject(dc, pen), ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+            Rectangle(dc, rc.left, rc.top, rc.right, rc.bottom);
+            SelectObject(dc, ob);
+            SelectObject(dc, op);
+            DeleteObject(pen);
+            ReleaseDC(h, dc);
+        }
+        return r;
+    }
+    if (msg == WM_NCDESTROY) s_comboOld.erase(h);
+    return old ? CallWindowProcW(old, h, msg, wp, lp) : DefWindowProcW(h, msg, wp, lp);
+}
+
+static HWND MkCombo(int page, int x, int y, int w, int id) {
+    HWND cb = MkP(page, L"COMBOBOX", L"", CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL | WS_TABSTOP, x, y, w, 200, id, g_font);
+    if (cb) {
+        WNDPROC old = (WNDPROC)SetWindowLongPtrW(cb, GWLP_WNDPROC, (LONG_PTR)ComboProc);
+        if (old) s_comboOld[cb] = old;
+    }
+    // 用自绘小窗口盖住系统画的白色下拉箭头（按字段实际高度垂直居中，宽 26）
+    RECT crc{};
+    GetWindowRect(cb, &crc);
+    POINT tl = { crc.left, crc.top };
+    ScreenToClient(g_hwnd, &tl);
+    int fw = crc.right - crc.left, fh = crc.bottom - crc.top;
+    if (fw <= 0) fw = S(w);
+    if (fh <= 0 || fh > 80) fh = S(26);
+    int aw = S(24);
+    HWND ar = CreateWindowExW(0, L"DhArrow", L"", WS_CHILD | WS_VISIBLE, tl.x + fw - aw, tl.y + (fh - S(26)) / 2, aw, S(26), g_hwnd, nullptr, g_hInst, nullptr);
+    if (ar) {
+        SetWindowLongPtrW(ar, GWLP_USERDATA, (LONG_PTR)cb);
+        if (page >= 0) g_pageCtrls[page].push_back(ar);
+    }
+    return cb;
+}
+
+// 触发方式联动：选「立即触发」→ 倒计时相关置灰不可改；选「倒计时确认」→ 冷却置灰不可改
+static void UpdateTriggerModeUi() {
+    if (!g_vRbConfirm) return;
+    bool confirm = ChkGet(g_vRbConfirm);
+    // 倒计时确认专属：倒计时秒数 / 触发后模式 / 提示音（立即触发时程序完全不响，音量与试听一起置灰）
+    HWND confirmCtrls[] = { g_vEdConfirmSec, g_vHntConfirmSec, g_vLblAfter, g_vRbNextRound, g_vRbCdRepeat,
+                            g_vLblVol, g_vSldVol, g_vLblVolVal, g_vBtnPreview };
+    HWND immediateCtrls[] = { g_vLblCd, g_vEdCooldown, g_vHntCd };
+    for (HWND h : confirmCtrls) if (h) { EnableWindow(h, confirm ? TRUE : FALSE); InvalidateRect(h, nullptr, TRUE); }
+    for (HWND h : immediateCtrls) if (h) { EnableWindow(h, confirm ? FALSE : TRUE); InvalidateRect(h, nullptr, TRUE); }
+    if (!confirm) PlaySoundW(nullptr, nullptr, 0);   // 立即触发：连正在播的提示音也停掉
+}
+
+// ---- 配置 → 界面
+static void ApplyConfigToUi() {
+    Config c;
+    { std::lock_guard<std::mutex> lk(g_cfgMu); c = g_cfg; }
+    VSetText(g_vEdKeyword, c.keywords);
+    VSetText(g_vEdKey, c.key);
+    VSetText(g_vEdCooldown, std::to_wstring(c.cooldownMs));
+    VSetText(g_vEdHotkey, c.hotkey);
+    VSetText(g_vEdAutoDelay, std::to_wstring(c.autoDelaySec));
+    VSetText(g_vEdConfirmSec, std::to_wstring(c.confirmSec));
+    ChkSet(g_vChkOnlyGame, (c.onlyGame));
+    ChkSet(g_vChkFuzzy, (c.fuzzy));
+    ChkSet(g_vChkAuto, (c.autoMode));
+    ChkSet(g_vRbImmediate, c.triggerMode != 1);
+    ChkSet(g_vRbConfirm, (c.triggerMode == 1));
+    ChkSet(g_vRbNextRound, c.cdRepeat == 0);
+    ChkSet(g_vRbCdRepeat, (c.cdRepeat));
+    ChkSet(g_vChkVoice, (c.voiceEnabled));
+    {
+        int vol = c.beepVolume < 0 ? 0 : (c.beepVolume > 100 ? 100 : c.beepVolume);
+        if (g_vSldVol) SendMessageW(g_vSldVol, TBM_SETPOS, TRUE, vol);
+        VSetText(g_vLblVolVal, std::to_wstring(vol) + L"%");
+    }
+    {
+        int n = (int)SendMessageW(g_vCbMic, CB_GETCOUNT, 0, 0), sel = 0;
+        for (int i = 0; i < n; ++i)
+            if ((int)SendMessageW(g_vCbMic, CB_GETITEMDATA, i, 0) == c.micIndex) { sel = i; break; }
+        SendMessageW(g_vCbMic, CB_SETCURSEL, sel, 0);
+    }
+    // Alt 防卡
+    ChkSet(g_hChkAlt, (c.altEnabled));
+    { wchar_t d[32]; FormatDelaySec(c.altDelayMs, d); SetWindowTextW(g_hAltDelay, d); }
+    // 分辨率自动切换
+    ChkSet(g_hChkEnable, (c.resEnabled));
+    ChkSet(g_hChkRes2, (c.afterFixed));
+    EnableWindow(g_hComboRes2, c.afterFixed ? TRUE : FALSE);
+    EnableWindow(g_hComboHz2, c.afterFixed ? TRUE : FALSE);
+    // 设置页：开机自动启动（注册表）
+    if (g_hChkAutoStart) ChkSet(g_hChkAutoStart, (IsAutoStart()));
+    if (g_hChkMinClose) ChkSet(g_hChkMinClose, c.minimizeOnClose);
+    UpdateTriggerModeUi();
+}
+
+// ---- 界面 → 配置
+static void ApplyUiToConfig() {
+    std::lock_guard<std::mutex> lk(g_cfgMu);
+    g_cfg.keywords = TrimW(VGetText(g_vEdKeyword));
+    g_cfg.key = TrimW(VGetText(g_vEdKey));
+    int cd = _wtoi(VGetText(g_vEdCooldown).c_str());
+    g_cfg.cooldownMs = cd < 0 ? 0 : (cd > 60000 ? 60000 : cd);
+    g_cfg.hotkey = TrimW(VGetText(g_vEdHotkey));
+    g_cfg.onlyGame = ChkGet(g_vChkOnlyGame);
+    g_cfg.fuzzy = ChkGet(g_vChkFuzzy);
+    g_cfg.autoMode = ChkGet(g_vChkAuto);
+    int ad = _wtoi(VGetText(g_vEdAutoDelay).c_str());
+    g_cfg.autoDelaySec = ad < 0 ? 0 : (ad > 600 ? 600 : ad);
+    g_cfg.triggerMode = (ChkGet(g_vRbConfirm)) ? 1 : 0;
+    int cs = _wtoi(VGetText(g_vEdConfirmSec).c_str());
+    g_cfg.confirmSec = cs < 1 ? 15 : (cs > 600 ? 600 : cs);
+    g_cfg.beepVolume = g_vSldVol ? (int)SendMessageW(g_vSldVol, TBM_GETPOS, 0, 0) : g_cfg.beepVolume;
+    g_cfg.cdRepeat = (ChkGet(g_vRbCdRepeat)) ? 1 : 0;
+    g_cfg.voiceEnabled = ChkGet(g_vChkVoice);
+    int sel = (int)SendMessageW(g_vCbMic, CB_GETCURSEL, 0, 0);
+    if (sel >= 0) g_cfg.micIndex = (int)SendMessageW(g_vCbMic, CB_GETITEMDATA, sel, 0);
+    // Alt 防卡（延迟由 OnAltDelayChanged 写）
+    g_cfg.altEnabled = ChkGet(g_hChkAlt);
+    // 分辨率
+    g_cfg.resEnabled = ChkGet(g_hChkEnable);
+    g_cfg.afterFixed = ChkGet(g_hChkRes2);
+    if (g_hChkMinClose) g_cfg.minimizeOnClose = ChkGet(g_hChkMinClose);
+}
+
+static void UpdateVoiceStatus() {
+    Config c;
+    { std::lock_guard<std::mutex> lk(g_cfgMu); c = g_cfg; }
+    if (!c.masterEnabled) {
+        VSetText(g_vStatus, L"○ 总开关已关闭");
+        VSetText(g_vBtnToggle, L"开始监听");
+        return;
+    }
+    if (!c.voiceEnabled) {
+        VSetText(g_vStatus, L"○ 语音助手已停用");
+        VSetText(g_vBtnToggle, L"开始监听");
+        return;
+    }
+    if (g_cdActive && g_running) {
+        VSetText(g_vStatus, L"● 监听中（倒计时中，按左键触发）");
+        VSetText(g_vBtnToggle, L"停止监听");
+        return;
+    }
+    std::wstring s;
+    if (g_running) {
+        s = L"● 监听中";
+        int n = g_triggers.load();
+        if (n > 0) {
+            time_t t = (time_t)g_lastTriggerEpoch.load();
+            struct tm* lt = localtime(&t);
+            wchar_t tb[32] = L"";
+            if (lt) swprintf(tb, 32, L"%02d:%02d:%02d", lt->tm_hour, lt->tm_min, lt->tm_sec);
+            s += L" | 已触发 " + std::to_wstring(n) + L" 次 " + tb;
+        } else {
+            s += L" | 等待关键词…";
+        }
+    } else if (g_startPending) {
+        s = L"● 正在开始监听…";
+    } else if (c.autoMode) {
+        s = L"○ 等待三角洲启动…";
+    } else {
+        s = L"○ 已停止";
+    }
+    VSetText(g_vStatus, s);
+    VSetText(g_vBtnToggle, (g_running || g_startPending) ? L"停止监听" : L"开始监听");
+    if (g_page == 0) InvalidateRect(g_vStatus, nullptr, FALSE);
+}
+
+// 语音：关闭/恢复（语音开关会用到）
+static void RefreshVoiceRunState() {
+    Config c;
+    { std::lock_guard<std::mutex> lk(g_cfgMu); c = g_cfg; }
+    if (!c.masterEnabled || !c.voiceEnabled) {
+        StopCountdown();
+        StopWorker();
+    } else {
+        g_userPaused = false;
+        g_lastAutoStartAttempt = 0;
+        if (c.autoMode) AutoTick();
+        else if (c.startOnLaunch && !g_running) StartWorker();
+    }
+    UpdateVoiceStatus();
+}
+
+static void ApplyMasterSwitch(bool on) {
+    { std::lock_guard<std::mutex> lk(g_cfgMu); g_cfg.masterEnabled = on; }
+    SaveConfig();
+    Log(on ? L"总开关：已启用" : L"总开关：已关闭（暂停全部功能）");
+    RefreshVoiceRunState();
+}
+
+// ------------------------------------------------------------ 页面切换 / 设置页信息
+static void UpdateSettingsInfo() {
+    if (!g_hTxtCfg) return;
+    bool minClose = true;
+    { std::lock_guard<std::mutex> lk(g_cfgMu); minClose = g_cfg.minimizeOnClose; }
+    SetWindowTextW(g_hTxtCfg, (L"配置文件：" + ConfigPath()).c_str());
+    SetWindowTextW(g_hTxtLog, (L"日志文件：" + g_logFilePath).c_str());
+    std::wstring ver = std::wstring(L"版本：") + kVersion + L"  ·  运行权限：" +
+        (IsProcessElevated() ? L"管理员" : L"普通用户（游戏为管理员时建议以管理员运行）") +
+        L"  ·  开机自启：" + (IsAutoStart() ? L"已开启" : L"未开启") +
+        L"  ·  关闭按钮：" + (minClose ? L"最小化到托盘" : L"直接退出");
+    SetWindowTextW(g_hTxtVer, ver.c_str());
+    std::wstring mdl = g_modelDir;
+    bool ok = PathExists(mdl + L"\\am\\final.mdl");
+    SetWindowTextW(g_hTxtModel, ok ? (L"离线语音模型：已就绪（" + mdl + L"）").c_str()
+                                   : (L"离线语音模型：缺失！请确认 model 文件夹完整（" + mdl + L"）").c_str());
+}
+
+// 下拉框重绘后会把系统画的白色箭头露出来：把所有箭头覆盖层重画一遍
+static void RefreshArrows() {
+    for (int i = 0; i < 4; ++i)
+        for (HWND h : g_pageCtrls[i]) {
+            wchar_t cls[32] = { 0 };
+            GetClassNameW(h, cls, 32);
+            if (!_wcsicmp(cls, L"DhArrow")) InvalidateRect(h, nullptr, FALSE);
+        }
+}
+
+static void SwitchPage(int p) {
+    if (p < 0 || p > 3) return;
+    g_page = p;
+    for (int i = 0; i < 4; ++i)
+        for (HWND h : g_pageCtrls[i])
+            ShowWindow(h, i == p ? SW_SHOW : SW_HIDE);
+    if (p == 3) UpdateSettingsInfo();
+    InvalidateRect(g_hwnd, nullptr, FALSE);
+    RefreshArrows();
+}
+
+// ------------------------------------------------------------ 绘制
+static void UiFillRound(HDC dc, const RECT& r, COLORREF fill, COLORREF border, int rad) {
+    HBRUSH b = CreateSolidBrush(fill);
+    HPEN p = CreatePen(PS_SOLID, 1, border);
+    HGDIOBJ ob = SelectObject(dc, b), op = SelectObject(dc, p);
+    RoundRect(dc, S(r.left), S(r.top), S(r.right), S(r.bottom), S(rad), S(rad));
+    SelectObject(dc, ob);
+    SelectObject(dc, op);
+    DeleteObject(b);
+    DeleteObject(p);
+}
+
+static void UiText(HDC dc, const std::wstring& s, RECT r, HFONT f, COLORREF clr, UINT flags) {
+    HGDIOBJ of = SelectObject(dc, f);
+    SetTextColor(dc, clr);
+    SetBkMode(dc, TRANSPARENT);
+    DrawTextW(dc, s.c_str(), (int)s.size(), &r, flags);
+    SelectObject(dc, of);
+}
+
+static void PaintUi(HWND hwnd, HDC dc) {
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+    HBRUSH bg = CreateSolidBrush(kClrBg);
+    FillRect(dc, &rc, bg);
+    DeleteObject(bg);
+
+    // 侧栏
+    RECT sb = { 0, 0, S(176), rc.bottom };
+    HBRUSH sbb = CreateSolidBrush(kClrSide);
+    FillRect(dc, &sb, sbb);
+    DeleteObject(sbb);
+
+    // logo 方块
+    {
+        RECT lg = { 18, 20, 48, 50 };
+        HBRUSH lb = CreateSolidBrush(kClrAccent2);
+        HPEN lp = CreatePen(PS_SOLID, 1, kClrAccent2);
+        HGDIOBJ ob = SelectObject(dc, lb), op = SelectObject(dc, lp);
+        RoundRect(dc, S(lg.left), S(lg.top), S(lg.right), S(lg.bottom), S(9), S(9));
+        SelectObject(dc, ob);
+        SelectObject(dc, op);
+        DeleteObject(lb);
+        DeleteObject(lp);
+        RECT tr = { 18, 20, 48, 50 };
+        UiText(dc, L"DG", tr, g_fontBold, RGB(255, 255, 255), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        UiText(dc, L"Delta Game", RECT{ 56, 10, 172, 30 }, g_fontSection, kClrText, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        UiText(dc, L"Voice Assistant", RECT{ 56, 28, 172, 44 }, g_fontSmall, kClrMuted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        UiText(dc, kVersion, RECT{ 56, 44, 172, 60 }, g_fontSmall, kClrAccent, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    // 导航
+    for (int i = 0; i < 4; ++i) {
+        RECT r = NavRect(i);
+        RECT sr = { S(r.left), S(r.top), S(r.right), S(r.bottom) };
+        bool active = (i == g_page);
+        if (active || i == g_navHover) {
+            HBRUSH nb = CreateSolidBrush(active ? kClrCardHover : RGB(243, 246, 249));
+            HPEN np = CreatePen(PS_SOLID, 1, active ? RGB(206, 232, 216) : RGB(243, 246, 249));
+            HGDIOBJ ob = SelectObject(dc, nb), op = SelectObject(dc, np);
+            RoundRect(dc, sr.left, sr.top, sr.right, sr.bottom, S(8), S(8));
+            SelectObject(dc, ob);
+            SelectObject(dc, op);
+            DeleteObject(nb);
+            DeleteObject(np);
+        }
+        if (active) {
+            HBRUSH ab = CreateSolidBrush(kClrAccent);
+            RECT bar = { sr.left, sr.top + S(9), sr.left + S(3), sr.bottom - S(9) };
+            FillRect(dc, &bar, ab);
+            DeleteObject(ab);
+        }
+        RECT tr = { sr.left + S(16), sr.top, sr.right, sr.bottom };
+        UiText(dc, kNavName[i], tr, active ? g_fontBold : g_font, active ? kClrAccent : kClrNavText,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    // 侧栏底部
+    UiText(dc, L"作者 770", RECT{ 20, 548, 168, 568 }, g_fontSmall, RGB(128, 140, 154), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    UiText(dc, L"抖音 1241222599", RECT{ 20, 568, 168, 588 }, g_fontSmall, RGB(160, 170, 182), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+    // 分隔线
+    {
+        HPEN pen = CreatePen(PS_SOLID, 1, RGB(226, 232, 240));
+        HGDIOBJ op = SelectObject(dc, pen);
+        MoveToEx(dc, S(176), 0, nullptr);
+        LineTo(dc, S(176), rc.bottom);
+        MoveToEx(dc, S(176), S(56), nullptr);
+        LineTo(dc, rc.right, S(56));
+        SelectObject(dc, op);
+        DeleteObject(pen);
+    }
+
+    // 顶栏：页面标题 + 副标题
+    UiText(dc, kPageTitle[g_page], RECT{ 200, 10, 760, 40 }, g_fontPageTitle, kClrText, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    UiText(dc, kPageSub[g_page], RECT{ 200, 32, 800, 52 }, g_fontSmall, kClrMuted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+    // 顶栏按钮：最小化 / 关闭
+    for (int k = 0; k < 2; ++k) {
+        RECT r = (k == 0) ? MinBtnRect() : CloseBtnRect();
+        RECT sr = { S(r.left), S(r.top), S(r.right), S(r.bottom) };
+        if (g_topBtnHover == k) {
+            HBRUSH hb = CreateSolidBrush(k == 0 ? RGB(233, 238, 244) : RGB(229, 72, 77));
+            HGDIOBJ ob = SelectObject(dc, hb);
+            RoundRect(dc, sr.left, sr.top, sr.right, sr.bottom, S(6), S(6));
+            SelectObject(dc, ob);
+            DeleteObject(hb);
+        }
+        COLORREF gcol = (k == 1 && g_topBtnHover == 1) ? RGB(255, 255, 255) : kClrNavText;
+        if (k == 0) {
+            HBRUSH gb = CreateSolidBrush(gcol);
+            RECT bar = { sr.left + S(9), sr.top + S(14), sr.right - S(9), sr.top + S(16) };
+            FillRect(dc, &bar, gb);
+            DeleteObject(gb);
+        } else {
+            HPEN pen = CreatePen(PS_SOLID, 2, gcol);
+            HGDIOBJ op = SelectObject(dc, pen);
+            MoveToEx(dc, sr.left + S(10), sr.top + S(10), nullptr);
+            LineTo(dc, sr.right - S(10), sr.bottom - S(10));
+            MoveToEx(dc, sr.right - S(10), sr.top + S(10), nullptr);
+            LineTo(dc, sr.left + S(10), sr.bottom - S(10));
+            SelectObject(dc, op);
+            DeleteObject(pen);
+        }
+    }
+
+    // 卡片
+    for (int i = 0; i < kUiCardCount[g_page]; ++i)
+        UiFillRound(dc, kUiCard[g_page][i], kClrCard, kClrBorder, 10);
+}
+
+// ------------------------------------------------------------ 构建界面
+static void BuildUi() {
+    // ================= 页面 0：语音助手 =================
+    MkSec(0, L"语音设置", 208, 76);
+    g_vChkVoice = MkChk(0, L"启用语音助手", 208, 102, 160, IDC_CHK_VOICE, g_fontBold);
+    g_vChkMaster = nullptr;
+
+    MkLabel(0, L"关键词", 208, 128, 52, 20);
+    g_vEdKeyword = MkEdit(0, 264, 124, 118, 24, VIDC_ED_KEYWORD);
+    MkLabel(0, L"触发按键", 398, 128, 58, 20);
+    g_vEdKey = MkEdit(0, 460, 124, 70, 24, VIDC_ED_KEY);
+    MkHint(0, L"U / F5 / ctrl+G / mouse_x1", 542, 128, 220, 20);
+
+    MkLabel(0, L"触发方式", 208, 156, 60, 20);
+    g_vRbImmediate = MkRadio(0, L"立即触发", 272, 156, 80, VIDC_RB_IMMEDIATE, WS_GROUP);
+    g_vRbConfirm = MkRadio(0, L"倒计时确认：听到后", 356, 156, 142, VIDC_RB_CONFIRM, 0, g_fontSmall);
+    g_vEdConfirmSec = MkEdit(0, 502, 152, 36, 24, VIDC_ED_CONFIRMSEC);
+    g_vHntConfirmSec = MkHint(0, L"秒内按鼠标左键触发", 544, 156, 130, 20);
+
+    g_vLblAfter = MkLabel(0, L"倒计时触发后", 208, 184, 84, 20);
+    g_vRbNextRound = MkRadio(0, L"立刻开始下一轮", 296, 184, 118, VIDC_RB_NEXT_ROUND, WS_GROUP, g_fontSmall);
+    g_vRbCdRepeat = MkRadio(0, L"可反复触发：松开左键再按左键（直到倒计时结束）", 418, 184, 380, VIDC_RB_CDREPEAT, 0, g_fontSmall);
+
+    g_vLblCd = MkLabel(0, L"冷却(ms)", 208, 212, 60, 20);
+    g_vEdCooldown = MkEdit(0, 272, 208, 46, 24, VIDC_ED_COOLDOWN);
+    g_vHntCd = MkHint(0, L"只对「立即触发」生效：触发一次后这段时间内不再重复触发", 330, 212, 400, 20);
+
+    g_vChkOnlyGame = MkChk(0, L"仅三角洲在前台时触发", 208, 238, 186, VIDC_CHK_ONLYGAME);
+    g_vChkFuzzy = MkChk(0, L"拼音模糊匹配（容错）", 410, 238, 180, VIDC_CHK_FUZZY);
+
+    g_vChkAuto = MkChk(0, L"自动检测三角洲：启动后", 208, 264, 196, VIDC_CHK_AUTO);
+    g_vEdAutoDelay = MkEdit(0, 412, 260, 40, 24, VIDC_ED_AUTODELAY);
+    MkHint(0, L"秒开始监听，退出游戏自动停止", 458, 264, 240, 20);
+
+    MkLabel(0, L"快捷键", 208, 292, 52, 20);
+    g_vEdHotkey = MkEdit(0, 264, 288, 100, 24, VIDC_ED_HOTKEY);
+    MkLabel(0, L"麦克风", 380, 292, 52, 20);
+    g_vCbMic = MkCombo(0, 436, 288, 180, VIDC_CB_MIC);
+    FillMicList();
+
+    g_vLblVol = MkLabel(0, L"提示音音量", 208, 320, 70, 20);
+    g_vSldVol = MkP(0, L"msctls_trackbar32", L"", WS_TABSTOP | TBS_HORZ | TBS_AUTOTICKS, 284, 314, 150, 26, VIDC_SLD_VOL, g_font);
+    SendMessageW(g_vSldVol, TBM_SETRANGE, TRUE, MAKELONG(0, 100));
+    SendMessageW(g_vSldVol, TBM_SETTICFREQ, 10, 0);
+    SendMessageW(g_vSldVol, TBM_SETPOS, TRUE, 60);
+    g_vLblVolVal = MkP(0, L"STATIC", L"60%", SS_LEFT, 440, 318, 44, 20, VIDC_LBL_VOLVAL, g_font);
+    g_vBtnPreview = MkP(0, L"BUTTON", L"试听", WS_TABSTOP | BS_PUSHBUTTON, 488, 314, 60, 26, VIDC_BTN_PREVIEW, g_font);
+
+    g_vBtnToggle = MkBtn(0, L"开始监听", 208, 348, 96, VIDC_BTN_TOGGLE);
+    g_vBtnTest = MkBtn(0, L"测试按键", 310, 348, 96, VIDC_BTN_TEST);
+    g_vBtnSave = MkBtn(0, L"保存配置", 412, 348, 96, VIDC_BTN_SAVE);
+    g_vStatus = MkP(0, L"STATIC", L"", SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS, 524, 348, 364, 28, IDC_VSTATUS, g_fontBold);
+    g_vHeard = MkHint(0, L"最近识别：", 208, 382, 680, 18);
+
+    // 日志卡
+    MkSec(0, L"运行日志", 208, 418);
+    MkHint(0, L"helper.log", 820, 420, 70, 18);
+    g_hLog = MkP(0, L"EDIT", L"", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_NOHIDESEL, 208, 444, 680, 152, IDC_LOG, g_fontLog);
+    // ================= 页面 1：Alt 防卡 =================
+    MkSec(1, L"Alt 防卡", 208, 76);
+    g_hChkAlt = MkChk(1, L"启用 Alt 防卡（只在游戏运行时生效）", 208, 102, 300, IDC_CHK_ALT, g_fontBold);
+    MkLabel(1, L"补发延迟", 208, 136, 60, 20);
+    g_hAltDelay = MkP(1, L"EDIT", L"", WS_BORDER | ES_CENTER | ES_AUTOHSCROLL, 272, 132, 50, 24, IDC_EDIT_ALT_DELAY, g_font);
+    MkHint(1, L"秒（可填小数 0.02~5）", 328, 136, 170, 20);
+    g_hAltCount = MkP(1, L"STATIC", L"已帮你复位 Alt：0 次", SS_RIGHT, 660, 136, 228, 20, IDC_ALT_COUNT, g_fontBold);
+    MkP(1, L"STATIC", L"按住 Alt 再按任意键后，游戏会把 Alt 判成一直按住 → 松开 Alt 后按设定秒数自动补发一次 Alt 松开；补发前再按 Alt 会取消这次补发。", SS_LEFT,
+        208, 170, 680, 42, IDC_ALT_DESC, g_fontSmall);
+    MkHint(1, L"只有以下条件全部满足才真正补发：键盘上没有按着其它键 + 三角洲在前台 + 最多等 5 秒（超时放弃本次）", 208, 222, 680, 20);
+    MkHint(1, L"只按 Alt（没按其它键）不会触发；若游戏以管理员身份运行，本程序也要以管理员身份运行。", 208, 246, 680, 20);
+
+    MkSec(1, L"为什么会有这个问题", 208, 326);
+    MkP(1, L"STATIC", L"用 Alt+D / Alt+F 这类组合键时，游戏偶尔会漏掉 Alt 抬起的消息，于是把 Alt 当成一直按住（技能锁住、画面提示 Alt 被按住）。\r\n本功能就是替你补发一次「左 Alt 松开」，等价于你再按一下 Alt；日志右侧会记录已经帮你复位了多少次。", SS_LEFT,
+        208, 354, 680, 50, IDC_ALT_HINT2, g_fontSmall);
+
+    // ================= 页面 2：分辨率自动切换 =================
+    MkSec(2, L"分辨率自动切换", 208, 76);
+    g_hChkEnable = MkChk(2, L"启用自动切换", 208, 102, 140, IDC_CHK_ENABLE, g_fontBold);
+    MkLabel(2, L"游戏运行时", 208, 136, 72, 20);
+    g_hComboRes = MkCombo(2, 284, 132, 130, IDC_COMBO_RES);
+    MkLabel(2, L"刷新率", 424, 136, 52, 20);
+    g_hComboHz = MkCombo(2, 478, 132, 80, IDC_COMBO_HZ);
+    MkLabel(2, L"Hz", 562, 136, 24, 20);
+    g_hCur = MkP(2, L"STATIC", L"当前：-", SS_RIGHT | SS_CENTERIMAGE | SS_ENDELLIPSIS, 600, 136, 288, 20, IDC_CUR, g_font);
+
+    g_hChkRes2 = MkChk(2, L"退出游戏后固定使用下面的分辨率", 208, 170, 230, IDC_CHK_RES2);
+    g_hComboRes2 = MkCombo(2, 444, 166, 130, IDC_COMBO_RES2);
+    g_hComboHz2 = MkCombo(2, 588, 166, 80, IDC_COMBO_HZ2);
+    MkLabel(2, L"Hz", 672, 170, 24, 20);
+
+    g_hStatus = MkP(2, L"STATIC", L"状态：正在初始化…", SS_LEFT | SS_ENDELLIPSIS, 208, 204, 680, 20, IDC_STATUS, g_fontBold);
+    g_hBtnTest = MkBtn(2, L"试一下（切 3 秒后恢复）", 208, 236, 190, IDC_BTN_TEST);
+    MkHint(2, L"关闭窗口的默认行为可在「设置」页调整", 412, 242, 480, 18);
+
+    MkSec(2, L"提示", 208, 316);
+    MkP(2, L"STATIC", L"· 进游戏自动切到「游戏运行时」的分辨率；游戏完全退出约 1 秒后按上面设置恢复（勾了「退出游戏后固定使用」就切到那个固定值）。\r\n· 游戏位置（路径）已移到「设置」页，首次安装或路径失效时会自动检测。\r\n· 要是分辨率被改坏了：双击程序文件夹里的「恢复分辨率.bat」，或右键托盘图标 →「退出（恢复分辨率）」。", SS_LEFT,
+        208, 344, 680, 70, IDC_RES_HINT, g_fontSmall);
+    MkSec(2, L"备用", 208, 424);
+    MkHint(2, L"如果游戏正在运行时不想被切分辨率：把上面的「启用自动切换」取消勾选即可（已切换的会先帮你恢复）。", 208, 452, 680, 20);
+
+    // ================= 页面 3：设置 =================
+    MkSec(3, L"关于作者", 208, 76);
+    MkP(3, L"STATIC", L"作者：770", SS_LEFT, 208, 102, 300, 22, IDC_TXT_AUTHOR, g_fontBold);
+    MkHint(3, L"抖音号：1241222599", 208, 126, 300, 18);
+    g_hBtnDouyin = MkBtn(3, L"打开抖音主页", 208, 150, 130, IDC_BTN_DOUYIN);
+    g_hBtnReward = MkBtn(3, L"打赏作者", 348, 150, 110, IDC_BTN_REWARD);
+    MkHint(3, L"觉得好用可以请作者喝杯咖啡～ 本程序免费使用，无广告无联网。", 208, 184, 680, 18);
+
+    MkSec(3, L"游戏位置", 208, 232);
+    MkLabel(3, L"游戏路径", 208, 262, 60, 20);
+    g_hGameLabel = MkP(3, L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS | SS_CENTERIMAGE, 272, 260, 404, 22, IDC_GAME_LABEL, g_font);
+    g_hBtnDetect = MkBtn(3, L"自动检测并应用", 688, 258, 190, IDC_BTN_DETECT);
+    MkHint(3, L"首次安装（没有配置文件）或路径失效时会自动检测一次；换电脑/换盘后可点「自动检测并应用」", 208, 292, 680, 18);
+
+    MkSec(3, L"通用", 208, 350);
+    g_hChkAutoStart = MkChk(3, L"开机自动启动（启动后最小化到托盘）", 208, 378, 280, IDC_CHK_AUTOSTART);
+    g_hChkMinClose = MkChk(3, L"关闭窗口时最小化到托盘（不退出程序）", 208, 402, 300, IDC_CHK_MINCLOSE);
+    MkBtn(3, L"打开程序文件夹", 208, 430, 130, IDC_BTN_OPENFOLDER);
+    MkBtn(3, L"打开日志文件", 348, 430, 120, IDC_BTN_OPENLOG);
+    MkBtn(3, L"清除残留并卸载", 478, 430, 140, IDC_BTN_CLEANUP);
+    MkHint(3, L"不勾「关闭窗口时最小化到托盘」则点关闭按钮直接退出（会先恢复分辨率）；「清除残留并卸载」会删掉 exe，不可恢复", 208, 460, 680, 18);
+
+    MkSec(3, L"信息", 208, 496);
+    g_hTxtCfg = MkP(3, L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 208, 520, 680, 18, IDC_TXT_CFG, g_fontSmall);
+    g_hTxtLog = MkP(3, L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 208, 541, 680, 18, IDC_TXT_LOG, g_fontSmall);
+    g_hTxtVer = MkP(3, L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 208, 562, 680, 18, IDC_TXT_VER, g_fontSmall);
+    g_hTxtModel = MkP(3, L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 208, 583, 680, 18, IDC_TXT_MODEL, g_fontSmall);
+    // 游戏路径 tooltip
+    g_hTip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+        CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, g_hwnd, nullptr, g_hInst, nullptr);
+    if (g_hTip) {
+        TOOLINFOW ti{};
+        ti.cbSize = sizeof(ti);
+        ti.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+        ti.hwnd = g_hwnd;
+        ti.uId = (UINT_PTR)g_hGameLabel;
+        ti.lpszText = (LPWSTR)L"";
+        SendMessageW(g_hTip, TTM_ADDTOOLW, 0, (LPARAM)&ti);
+    }
+
+    SwitchPage(0);
+}
+
+// ------------------------------------------------------------ 窗口过程
+static void OpenUrl(const wchar_t* url) { ShellExecuteW(nullptr, L"open", url, nullptr, nullptr, SW_SHOWNORMAL); }
+static void OpenPath(const std::wstring& p) { ShellExecuteW(nullptr, L"open", p.c_str(), nullptr, nullptr, SW_SHOWNORMAL); }
+
+static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_CREATE: {
+            g_hwnd = hwnd;
+            BuildUi();
+            ApplyConfigToUi();
+            LoadModes();
+            UpdateGameLabel();
+            UpdateCurrentLabel();
+            UpdateAltCountLabel();
+            {
+                Config c;
+                { std::lock_guard<std::mutex> lk(g_cfgMu); c = g_cfg; }
+                if (c.resEnabled) SetStatus(L"已启用 · 等待三角洲启动…", RGB(110, 120, 133));
+                else SetStatus(L"已停用 · 不会自动改分辨率", RGB(150, 150, 150));
+            }
+            UpdateVoiceStatus();
+            RefreshArrows();
+            Log(std::wstring(kAppTitle) + L" " + kVersion + L" 已启动");
+            Log(IsProcessElevated()
+                    ? L"权限：管理员（可向管理员权限的游戏发送按键）"
+                    : L"权限：普通用户 —— 若三角洲以管理员身份运行，按键会被系统拦截，请以管理员身份运行本程序");
+            return 0;
+        }
+        case WM_NCHITTEST: {
+            POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+            ScreenToClient(hwnd, &pt);
+            if (PtInS(MinBtnRect(), pt) || PtInS(CloseBtnRect(), pt)) return HTCLIENT;
+            if (pt.y < S(56)) return HTCAPTION;
+            if (pt.x < S(176) && pt.y < S(76)) return HTCAPTION;
+            return HTCLIENT;
+        }
+        case WM_LBUTTONDOWN: {
+            POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+            for (int i = 0; i < 4; ++i) {
+                if (PtInS(NavRect(i), pt)) { if (i != g_page) SwitchPage(i); return 0; }
+            }
+            if (PtInS(MinBtnRect(), pt)) { ShowWindow(hwnd, SW_MINIMIZE); return 0; }
+            if (PtInS(CloseBtnRect(), pt)) { PostMessageW(hwnd, WM_CLOSE, 0, 0); return 0; }
+            return 0;
+        }
+        case WM_MOUSEMOVE: {
+            POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+            if (!g_mouseTracking) {
+                TRACKMOUSEEVENT tme{};
+                tme.cbSize = sizeof(tme);
+                tme.dwFlags = TME_LEAVE;
+                tme.hwndTrack = hwnd;
+                TrackMouseEvent(&tme);
+                g_mouseTracking = true;
+            }
+            int nh = -1;
+            for (int i = 0; i < 4; ++i) if (PtInS(NavRect(i), pt)) nh = i;
+            int bh = -1;
+            if (PtInS(MinBtnRect(), pt)) bh = 0;
+            else if (PtInS(CloseBtnRect(), pt)) bh = 1;
+            if (nh != g_navHover || bh != g_topBtnHover) {
+                g_navHover = nh;
+                g_topBtnHover = bh;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        case WM_MOUSELEAVE:
+            g_mouseTracking = false;
+            if (g_navHover != -1 || g_topBtnHover != -1) { g_navHover = -1; g_topBtnHover = -1; InvalidateRect(hwnd, nullptr, FALSE); }
+            return 0;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(hwnd, &ps);
+            PaintUi(hwnd, dc);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_CTLCOLORSTATIC: {
+            HDC hdc = (HDC)wp;
+            int id = GetDlgCtrlID((HWND)lp);
+            COLORREF tc = kClrText;
+            switch (id) {
+                case IDC_SEC_TITLE: tc = kClrAccent; break;
+                case IDC_STATUS: tc = g_statusColor; break;
+                case IDC_CUR: tc = kClrMuted; break;
+                case IDC_GAME_LABEL: tc = g_gameLabelColor; break;
+                case IDC_HINT: case IDC_VHEARD: case IDC_VLBL_HINT: tc = kClrMuted; break;
+                case IDC_ALT_DESC: case IDC_ALT_HINT2: case IDC_RES_HINT: tc = kClrMuted; break;
+                case IDC_TXT_CFG: case IDC_TXT_LOG: case IDC_TXT_VER: case IDC_TXT_MODEL: tc = kClrMuted; break;
+                case IDC_VSTATUS: tc = kClrAccent; break;
+                default: break;
+            }
+            if (!IsWindowEnabled((HWND)lp)) tc = RGB(170, 178, 190);  // 禁用态统一浅灰
+            SetTextColor(hdc, tc);
+            SetBkColor(hdc, kClrCard);
+            SetBkMode(hdc, TRANSPARENT);
+            return (LRESULT)g_whiteBrush;
+        }
+        case WM_CTLCOLORBTN: {
+            HDC hdc = (HDC)wp;
+            SetBkColor(hdc, kClrCard);
+            SetTextColor(hdc, kClrText);
+            return (LRESULT)g_whiteBrush;
+        }
+        case WM_CTLCOLOREDIT: {
+            HDC hdc = (HDC)wp;
+            if (!IsWindowEnabled((HWND)lp)) {
+                SetBkColor(hdc, RGB(240, 242, 245));
+                SetTextColor(hdc, RGB(170, 178, 190));
+                return (LRESULT)(g_editDisBrush ? g_editDisBrush : g_editBrush);
+            }
+            SetBkColor(hdc, kClrEdit);
+            SetTextColor(hdc, kClrText);
+            return (LRESULT)g_editBrush;
+        }
+        case WM_CTLCOLORLISTBOX: {
+            HDC hdc = (HDC)wp;
+            SetBkColor(hdc, kClrCard);
+            SetTextColor(hdc, kClrText);
+            return (LRESULT)g_whiteBrush;
+        }
+        case WM_MEASUREITEM: {
+            MEASUREITEMSTRUCT* mi = (MEASUREITEMSTRUCT*)lp;
+            if (mi && mi->CtlType == ODT_COMBOBOX) { mi->itemHeight = (UINT)S(24); return TRUE; }
+            break;
+        }
+        case WM_DRAWITEM: {
+            DRAWITEMSTRUCT* di = (DRAWITEMSTRUCT*)lp;
+            if (!di) break;
+            if (di->CtlType == ODT_BUTTON) {
+                bool checked = ChkGet(di->hwndItem);
+                bool dis = (di->itemState & ODS_DISABLED) != 0;
+                bool radio = IsRadioId((int)di->CtlID);
+                RECT rc = di->rcItem;
+                HBRUSH bb = CreateSolidBrush(kClrCard);
+                FillRect(di->hDC, &rc, bb);
+                DeleteObject(bb);
+                wchar_t buf[256] = { 0 };
+                GetWindowTextW(di->hwndItem, buf, 256);
+                COLORREF tclr = dis ? RGB(110, 120, 132) : kClrText;
+                if (radio) {
+                    int d = S(15);
+                    int cy = (rc.top + rc.bottom) / 2;
+                    RECT cr = { rc.left + S(1), cy - d / 2, rc.left + S(1) + d, cy - d / 2 + d };
+                    HPEN cp = CreatePen(PS_SOLID, 2, dis ? RGB(198, 205, 214) : (checked ? kClrAccent : RGB(162, 174, 188)));
+                    HBRUSH cb = CreateSolidBrush(kClrCard);
+                    HGDIOBJ ob = SelectObject(di->hDC, cb), op = SelectObject(di->hDC, cp);
+                    Ellipse(di->hDC, cr.left, cr.top, cr.right + 1, cr.bottom + 1);
+                    SelectObject(di->hDC, ob);
+                    SelectObject(di->hDC, op);
+                    DeleteObject(cb);
+                    DeleteObject(cp);
+                    if (checked) {
+                        int dd = d - S(6);
+                        HBRUSH db = CreateSolidBrush(dis ? RGB(198, 205, 214) : kClrAccent);
+                        HPEN np = CreatePen(PS_SOLID, 1, dis ? RGB(198, 205, 214) : kClrAccent);
+                        HGDIOBJ ob2 = SelectObject(di->hDC, db), op2 = SelectObject(di->hDC, np);
+                        int cx = cr.left + d / 2, cyy = cr.top + d / 2;
+                        Ellipse(di->hDC, cx - dd / 2, cyy - dd / 2, cx - dd / 2 + dd, cyy - dd / 2 + dd);
+                        SelectObject(di->hDC, ob2);
+                        SelectObject(di->hDC, op2);
+                        DeleteObject(db);
+                        DeleteObject(np);
+                    }
+                    RECT tr = { cr.right + S(7), rc.top, rc.right, rc.bottom };
+                    SelectObject(di->hDC, g_font);
+                    SetTextColor(di->hDC, tclr);
+                    SetBkMode(di->hDC, TRANSPARENT);
+                    DrawTextW(di->hDC, buf, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                } else {
+                    int sw = S(34), sh = S(18);
+                    int cy = (rc.top + rc.bottom) / 2;
+                    RECT sr = { rc.left, cy - sh / 2, rc.left + sw, cy - sh / 2 + sh };
+                    COLORREF fill = checked ? (dis ? RGB(150, 208, 183) : kClrAccent) : RGB(204, 213, 223);
+                    HBRUSH sb = CreateSolidBrush(fill);
+                    HPEN sp = CreatePen(PS_SOLID, 1, checked ? fill : RGB(190, 200, 212));
+                    HGDIOBJ ob = SelectObject(di->hDC, sb), op = SelectObject(di->hDC, sp);
+                    RoundRect(di->hDC, sr.left, sr.top, sr.right + 1, sr.bottom + 1, sh, sh);
+                    SelectObject(di->hDC, ob);
+                    SelectObject(di->hDC, op);
+                    DeleteObject(sb);
+                    DeleteObject(sp);
+                    int kd = sh - S(4);
+                    RECT kr;
+                    if (checked) { kr = { sr.right - kd - S(2), cy - kd / 2, sr.right - S(2), cy - kd / 2 + kd }; }
+                    else { kr = { sr.left + S(2), cy - kd / 2, sr.left + S(2) + kd, cy - kd / 2 + kd }; }
+                    HBRUSH kb = CreateSolidBrush(RGB(255, 255, 255));
+                    HPEN kp = CreatePen(PS_SOLID, 1, checked ? fill : RGB(172, 184, 198));
+                    HGDIOBJ ob2 = SelectObject(di->hDC, kb), op2 = SelectObject(di->hDC, kp);
+                    Ellipse(di->hDC, kr.left, kr.top, kr.right + 1, kr.bottom + 1);
+                    SelectObject(di->hDC, ob2);
+                    SelectObject(di->hDC, op2);
+                    DeleteObject(kb);
+                    DeleteObject(kp);
+                    RECT tr = { sr.right + S(8), rc.top, rc.right, rc.bottom };
+                    SelectObject(di->hDC, g_font);
+                    SetTextColor(di->hDC, tclr);
+                    SetBkMode(di->hDC, TRANSPARENT);
+                    DrawTextW(di->hDC, buf, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                }
+                return TRUE;
+            }
+            if (di->CtlType == ODT_COMBOBOX) {
+                bool field = (di->itemID == (UINT)-1);
+                COLORREF bg = field ? kClrCard : ((di->itemState & ODS_SELECTED) ? RGB(224, 237, 252) : kClrCard);
+                HBRUSH bb = CreateSolidBrush(bg);
+                FillRect(di->hDC, &di->rcItem, bb);
+                DeleteObject(bb);
+                wchar_t buf[256] = { 0 };
+                if (field) {
+                    int sel = (int)SendMessageW(di->hwndItem, CB_GETCURSEL, 0, 0);
+                    if (sel >= 0) SendMessageW(di->hwndItem, CB_GETLBTEXT, sel, (LPARAM)buf);
+                } else {
+                    SendMessageW(di->hwndItem, CB_GETLBTEXT, di->itemID, (LPARAM)buf);
+                }
+                RECT rc = di->rcItem;
+                rc.left += S(8);
+                rc.right -= S(4);
+                if (field) rc.right -= S(18);
+                SelectObject(di->hDC, g_font);
+                SetTextColor(di->hDC, (di->itemState & ODS_DISABLED) ? RGB(110, 120, 132) : kClrText);
+                SetBkMode(di->hDC, TRANSPARENT);
+                DrawTextW(di->hDC, buf, -1, &rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+                return TRUE;
+            }
+            break;
+        }
+        case WM_HSCROLL: {
+            if (g_vSldVol && (HWND)lp == g_vSldVol) {
+                int v = (int)SendMessageW(g_vSldVol, TBM_GETPOS, 0, 0);
+                { std::lock_guard<std::mutex> lk(g_cfgMu); g_cfg.beepVolume = v; }
+                VSetText(g_vLblVolVal, std::to_wstring(v) + L"%");
+                RebuildToneWavs();
+            }
+            return 0;
+        }
+        case WM_HOTKEY: {
+            if (wp == 1) {
+                bool ven;
+                { std::lock_guard<std::mutex> lk(g_cfgMu); ven = g_cfg.voiceEnabled; }
+                if (!ven) {
+                    ChkSet(g_vChkVoice, true);
+                    ApplyUiToConfig();
+                    SaveConfig();
+                    RefreshVoiceRunState();
+                } else ToggleWorker();
+            }
+            return 0;
+        }
+        case WM_COMMAND: {
+            int id = LOWORD(wp);
+            int code = HIWORD(wp);
+            // 下拉展开 / 收起时重画箭头（展开时箭头朝上、改成绿色）
+            if (code == CBN_DROPDOWN || code == CBN_CLOSEUP) {
+                HWND cb = (HWND)lp;
+                for (int i = 0; i < 4 && cb; ++i)
+                    for (HWND c : g_pageCtrls[i])
+                        if ((HWND)GetWindowLongPtrW(c, GWLP_USERDATA) == cb) InvalidateRect(c, nullptr, FALSE);
+            }
+            // 下拉框选择变化：CBN_SELCHANGE = 1（注意和 BN_CLICKED = 0 区分，不能放进下面的 BN_CLICKED 分支里）
+            if (code == CBN_SELCHANGE) {
+                if (id == IDC_COMBO_RES) { OnResolutionChanged(); RefreshArrows(); }
+                else if (id == IDC_COMBO_HZ) { OnHzChanged(); RefreshArrows(); }
+                else if (id == IDC_COMBO_RES2) { OnAfterResChanged(); RefreshArrows(); }
+                else if (id == IDC_COMBO_HZ2) { OnAfterHzChanged(); RefreshArrows(); }
+                else if (id == VIDC_CB_MIC) {
+                    ApplyUiToConfig();
+                    SaveConfig();
+                    wchar_t nm[128] = { 0 };
+                    int sel = (int)SendMessageW(g_vCbMic, CB_GETCURSEL, 0, 0);
+                    if (sel >= 0) SendMessageW(g_vCbMic, CB_GETLBTEXT, (WPARAM)sel, (LPARAM)nm);
+                    Log(std::wstring(L"麦克风：") + nm + (g_running ? L"（正在监听，先停再开始监听后生效）" : L""));
+                }
+                return 0;
+            }
+            if (code == BN_CLICKED) {
+                // 自绘开关 / 单选：自己维护状态（BS_OWNERDRAW 不自动改状态）
+                {
+                    HWND ctl = GetDlgItem(hwnd, id);
+                    if (ctl) {
+                        if (IsRadioId(id)) {
+                            if (id == VIDC_RB_IMMEDIATE) { ChkSet(g_vRbImmediate, true); ChkSet(g_vRbConfirm, false); }
+                            else if (id == VIDC_RB_CONFIRM) { ChkSet(g_vRbConfirm, true); ChkSet(g_vRbImmediate, false); }
+                            else if (id == VIDC_RB_NEXT_ROUND) { ChkSet(g_vRbNextRound, true); ChkSet(g_vRbCdRepeat, false); }
+                            else { ChkSet(g_vRbCdRepeat, true); ChkSet(g_vRbNextRound, false); }
+                        } else {
+                            wchar_t cls[32] = { 0 };
+                            GetClassNameW(ctl, cls, 32);
+                            if (cls[0] == L'B' || cls[0] == L'b') ChkSet(ctl, !ChkGet(ctl));
+                        }
+                    }
+                }
+                if (id == VIDC_BTN_TOGGLE) {
+                    ToggleWorker();
+                } else if (id == VIDC_BTN_TEST) {
+                    ApplyUiToConfig();
+                    Config c;
+                    { std::lock_guard<std::mutex> lk(g_cfgMu); c = g_cfg; }
+                    KeyTap kt = ParseKey(c.key);
+                    if (kt.valid) {
+                        DWORD err = 0;
+                        int held = 0;
+                        if (SendKeyTap(kt, &err, &held)) Log(L"测试：已发送按键 " + c.key + L"（按住 " + std::to_wstring(held) + L"ms）");
+                        else Log(L"测试：按键注入失败（错误码 " + std::to_wstring(err) + L"）");
+                    } else {
+                        Log(L"按键设置无效：" + c.key + L"（示例：U / F5 / ctrl+G / mouse_x1）");
+                    }
+                } else if (id == VIDC_BTN_SAVE) {
+                    ApplyUiToConfig();
+                    SaveConfig();
+                    RegisterHotkeyFromConfig();
+                    ApplyAutoTimer();
+                    RefreshVoiceRunState();
+                    std::wstring kw;
+                    { std::lock_guard<std::mutex> lk(g_cfgMu); kw = g_cfg.keywords; }
+                    Log(L"配置已保存（关键词：" + kw + L"）");
+                } else if (id == VIDC_CHK_AUTO) {
+                    ApplyUiToConfig();
+                    SaveConfig();
+                    ApplyAutoTimer();
+                    UpdateVoiceStatus();
+                } else if (id == VIDC_BTN_PREVIEW) {
+                    PlayTone(g_wavPreview);
+                } else if (id == VIDC_RB_IMMEDIATE || id == VIDC_RB_CONFIRM) {
+                    ApplyUiToConfig();
+                    SaveConfig();
+                    StopCountdown();          // 换触发方式时把还在跑的倒计时停掉（立即触发下不该有倒计时、也不该响提示音）
+                    UpdateTriggerModeUi();
+                    UpdateVoiceStatus();
+                    bool cd;
+                    { std::lock_guard<std::mutex> lk(g_cfgMu); cd = (g_cfg.triggerMode == 1); }
+                    Log(cd ? L"触发方式：倒计时确认（按鼠标左键触发）" : L"触发方式：立即触发（不播放提示音）");
+                } else if (id == VIDC_RB_NEXT_ROUND || id == VIDC_RB_CDREPEAT) {
+                    ApplyUiToConfig();
+                    SaveConfig();
+                    bool rep;
+                    { std::lock_guard<std::mutex> lk(g_cfgMu); rep = (g_cfg.cdRepeat == 1); }
+                    Log(rep ? L"倒计时触发后：可反复触发（松开左键再按左键，直到倒计时结束）" : L"倒计时触发后：本轮结束，下一句关键词立刻开始新一轮");
+                } else if (id == IDC_CHK_VOICE) {
+                    ApplyUiToConfig();
+                    SaveConfig();
+                    bool ve;
+                    { std::lock_guard<std::mutex> lk(g_cfgMu); ve = g_cfg.voiceEnabled; }
+                    Log(ve ? L"语音助手：已启用" : L"语音助手：已停用");
+                    RefreshVoiceRunState();
+                } else if (id == IDC_CHK_AUTOSTART) {
+                    bool v = ChkGet(g_hChkAutoStart);
+                    SetAutoStart(v);
+                    Log(v ? L"已开启开机自动启动。" : L"已关闭开机自动启动。");
+                    UpdateSettingsInfo();
+                } else if (id == IDC_CHK_MINCLOSE) {
+                    bool v = ChkGet(g_hChkMinClose);
+                    { std::lock_guard<std::mutex> lk(g_cfgMu); g_cfg.minimizeOnClose = v; }
+                    SaveConfig();
+                    Log(v ? L"关闭按钮：最小化到托盘（程序继续在后台工作）" : L"关闭按钮：直接退出程序（会先恢复分辨率）");
+                    UpdateSettingsInfo();
+                } else if (id == IDC_CHK_ALT) {
+                    bool v = ChkGet(g_hChkAlt);
+                    ApplyAltEnabled(v);
+                } else if (id == IDC_CHK_ENABLE) {
+                    bool v = ChkGet(g_hChkEnable);
+                    ApplyEnabled(v);
+                } else if (id == IDC_BTN_DETECT) {
+                    StartDetect();
+                } else if (id == IDC_BTN_TEST) {
+                    OnTestClick();
+                } else if (id == IDC_BTN_CLEANUP) {
+                    OnCleanupClick();
+                } else if (id == IDC_BTN_DOUYIN) {
+                    OpenUrl(kDouyinUrl);
+                } else if (id == IDC_BTN_REWARD) {
+                    ShowReward();
+                } else if (id == IDC_BTN_OPENFOLDER) {
+                    OpenPath(g_exeDir);
+                } else if (id == IDC_BTN_OPENLOG) {
+                    OpenPath(g_logFilePath);
+                } else if (id == IDC_CHK_RES2) {
+                    bool v = ChkGet(g_hChkRes2);
+                    { std::lock_guard<std::mutex> lk(g_cfgMu); g_cfg.afterFixed = v; }
+                    SaveConfig();
+                    EnableWindow(g_hComboRes2, v ? TRUE : FALSE);
+                    EnableWindow(g_hComboHz2, v ? TRUE : FALSE);
+                    Log(v ? L"退出游戏后将固定使用所设分辨率。" : L"退出游戏后恢复进入游戏前的分辨率。");
+                }
+            } else if ((id == IDC_EDIT_ALT_DELAY) && (code == EN_CHANGE)) {
+                OnAltDelayChanged();
+            } else if ((id == IDC_EDIT_ALT_DELAY) && (code == EN_KILLFOCUS)) {
+                OnAltDelayKillFocus();
+            }
+            return 0;
+        }
+        case WM_TIMER: {
+            if (wp == TIMER_TICK) {
+                if (g_pendingDetect) { g_pendingDetect = false; StartDetect(); }
+                ReapWorker();
+                Tick();
+            } else if (wp == TIMER_TEST) {
+                OnTestDone();
+            } else if (wp == TIMER_ALT) {
+                AltTick();
+            } else if (wp == VTIMER_AUTO) {
+                AutoTick();
+            } else if (wp == VTIMER_COUNTDOWN) {
+                CountdownTick();
+            }
+            return 0;
+        }
+        case VWM_COUNTDOWN:
+            StartCountdown();
+            return 0;
+        case WM_APP_DETECT_DONE: {
+            std::wstring* p = (std::wstring*)lp;
+            if (p) { std::wstring exe = *p; delete p; OnDetectFinished(exe); }
+            return 0;
+        }
+        case WM_APP_TRAY: {
+            int ev = (int)lp;
+            if (ev == WM_LBUTTONDBLCLK) ShowMain();
+            else if (ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU) ShowTrayMenu();
+            return 0;
+        }
+        case VWM_LOG: {
+            std::wstring* s = (std::wstring*)lp;
+            if (s) { Log(*s); delete s; }
+            return 0;
+        }
+        case VWM_STATUS: {
+            std::wstring* s = (std::wstring*)lp;
+            if (s) { VSetText(g_vStatus, *s); delete s; }
+            return 0;
+        }
+        case VWM_HEARD: {
+            std::wstring* s = (std::wstring*)lp;
+            if (s) { VSetText(g_vHeard, L"最近识别：" + *s); delete s; }
+            return 0;
+        }
+        case VWM_TRIGGER:
+            ReapWorker();
+            UpdateVoiceStatus();
+            return 0;
+        case WM_CLOSE: {
+            // 由「设置 → 通用 → 关闭窗口时最小化到托盘」决定：最小化到托盘 或 直接退出
+            ApplyUiToConfig();
+            SaveConfig();
+            bool minClose;
+            { std::lock_guard<std::mutex> lk(g_cfgMu); minClose = g_cfg.minimizeOnClose; }
+            if (!minClose) { QuitApp(); return 0; }
+            ShowWindow(hwnd, SW_HIDE);
+            if (!g_trayHintShown) {
+                g_trayHintShown = true;
+                Balloon(kAppTitle, L"已最小化到托盘，右键托盘图标可退出。");
+            }
+            return 0;
+        }
+        case WM_DESTROY: {
+            StopWorkerAndWait();
+            if (g_cdActive) StopCountdown();
+            KillTimer(hwnd, VTIMER_AUTO);
+            KillTimer(hwnd, VTIMER_COUNTDOWN);
+            KillTimer(hwnd, TIMER_TICK);
+            KillTimer(hwnd, TIMER_ALT);
+            if (g_hotkeyRegistered) { UnregisterHotKey(hwnd, 1); g_hotkeyRegistered = false; }
+            if (g_altHook) { UnhookWindowsHookEx(g_altHook); g_altHook = nullptr; }
+            RemoveTray();
+            PostQuitMessage(0);
+            return 0;
+        }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// ------------------------------------------------------------ 崩溃日志
+// 出了未处理异常也留一条记录（只用 Win32 API，崩溃时不依赖 C++ 运行时）
+static LONG WINAPI CrashFilter(EXCEPTION_POINTERS *ep) {
+    DWORD code = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionCode : 0;
+    void *addr = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionAddress : nullptr;
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    wchar_t buf[256];
+    wsprintfW(buf, L"[%02d:%02d:%02d] 程序异常崩溃：错误码 0x%08X，地址 %p\r\n", st.wHour, st.wMinute, st.wSecond, code, addr);
+    HANDLE h = CreateFileW(g_logFilePath.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        std::string u = WideToUtf8(buf);
+        DWORD wrote = 0;
+        WriteFile(h, u.data(), (DWORD)u.size(), &wrote, nullptr);
+        FlushFileBuffers(h);
+        CloseHandle(h);
+    }
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+// ------------------------------------------------------------ 入口
+int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
+    g_hInst = hInstance;
+    wchar_t exePath[MAX_PATH * 2];
+    DWORD nExe = GetModuleFileNameW(nullptr, exePath, MAX_PATH * 2);
+    g_exeDir = DirNameOf(std::wstring(exePath, nExe));
+    g_modelDir = g_exeDir + L"\\" + kModelSub;
+    g_logFilePath = g_exeDir + L"\\helper.log";
+
+    {
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        if (GetFileAttributesExW(g_logFilePath.c_str(), GetFileExInfoStandard, &fad) &&
+            fad.nFileSizeHigh == 0 && fad.nFileSizeLow > 2 * 1024 * 1024) {
+            std::wstring oldLog = g_exeDir + L"\\helper.old.log";
+            MoveFileExW(g_logFilePath.c_str(), oldLog.c_str(), MOVEFILE_REPLACE_EXISTING);
+        }
+    }
+
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    bool minimized = false, noElevate = false, testMutex = false, cliRestore = false, cliQuiet = false;
+    std::wstring selftestWav;
+    for (int i = 1; i < argc; ++i) {
+        if (!_wcsicmp(argv[i], L"--minimized") || !_wcsicmp(argv[i], L"--min")) minimized = true;
+        else if (!_wcsicmp(argv[i], L"--no-elevate")) noElevate = true;
+        else if (!_wcsicmp(argv[i], L"--test-mutex")) testMutex = true;
+        else if (!_wcsicmp(argv[i], L"--restore")) cliRestore = true;
+        else if (!_wcsicmp(argv[i], L"--quiet")) cliQuiet = true;
+        else if (!_wcsicmp(argv[i], L"--selftest") && i + 1 < argc) selftestWav = argv[++i];
+    }
+
+    SetCurrentDirectoryW(g_exeDir.c_str()); // vosk 用 ANSI 相对路径打开模型
+    SetUnhandledExceptionFilter(CrashFilter);
+    InitPinyin();
+    LoadConfig();
+
+    if (cliRestore) return CliRestore(cliQuiet); // 应急恢复（不受单实例限制）
+    if (!selftestWav.empty()) return RunSelfTest(selftestWav);
+
+    // 管理员提权（三角洲以管理员运行，普通权限 SendInput 会被 UIPI 拦截）
+    if (!noElevate && !IsProcessElevated()) {
+        std::wstring selfArgs;
+        for (int i = 1; i < argc; ++i) {
+            if (i > 1) selfArgs += L' ';
+            std::wstring a = argv[i];
+            if (a.find(L' ') != std::wstring::npos || a.find(L'\t') != std::wstring::npos || a.find(L'"') != std::wstring::npos)
+                selfArgs += L'"' + a + L'"';
+            else
+                selfArgs += a;
+        }
+        SHELLEXECUTEINFOW sei{};
+        sei.cbSize = sizeof(sei);
+        sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+        sei.lpVerb = L"runas";
+        sei.lpFile = exePath;
+        sei.lpParameters = selfArgs.empty() ? nullptr : selfArgs.c_str();
+        sei.nShow = SW_SHOWNORMAL;
+        if (ShellExecuteExW(&sei)) {
+            if (sei.hProcess) CloseHandle(sei.hProcess);
+            return 0;
+        }
+    }
+
+    // 单实例
+    HANDLE mtx = CreateMutexW(nullptr, TRUE, testMutex ? L"DGVA_SingleInstance_Mutex_TEST" : L"DGVA_SingleInstance_Mutex");
+    if (mtx && GetLastError() == ERROR_ALREADY_EXISTS) {
+        HWND ex = FindWindowW(L"DgvaMain", nullptr);
+        if (ex) { ShowWindow(ex, SW_RESTORE); SetForegroundWindow(ex); }
+        else MessageBoxW(nullptr, (std::wstring(kAppTitle) + L" 已经在运行中（看屏幕右下角托盘图标）。").c_str(), kAppTitle, MB_OK | MB_ICONINFORMATION);
+        return 0;
+    }
+
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    INITCOMMONCONTROLSEX icc{};
+    icc.dwSize = sizeof(icc);
+    icc.dwICC = ICC_STANDARD_CLASSES | ICC_LINK_CLASS;
+    InitCommonControlsEx(&icc);
+
+    Gdiplus::GdiplusStartupInput gsi;
+    ULONG_PTR gdiToken = 0;
+    Gdiplus::GdiplusStartup(&gdiToken, &gsi, nullptr);
+
+    SetProcessDPIAware();
+    HDC dc = GetDC(nullptr);
+    g_dpi = GetDeviceCaps(dc, LOGPIXELSX);
+    ReleaseDC(nullptr, dc);
+    if (g_dpi <= 0) g_dpi = 96;
+
+    InitDarkApp(); // 让标准控件（复选框 / 输入框 / 下拉框 / 滚动条）走 Win10 暗色主题
+
+    g_bgColor = kClrBg;
+    g_bgBrush = CreateSolidBrush(g_bgColor);
+    g_whiteBrush = CreateSolidBrush(kClrCard);
+    g_editBrush = CreateSolidBrush(kClrEdit);
+    g_editDisBrush = CreateSolidBrush(RGB(240, 242, 245));
+    g_font = MakeFont(9, FW_NORMAL);
+    g_fontBold = MakeFont(9, FW_BOLD);
+    g_fontTitle = MakeFont(16, FW_BOLD);
+    g_fontPageTitle = MakeFont(15, FW_BOLD);
+    g_fontSmall = MakeFont(8, FW_NORMAL);
+    g_fontLog = MakeFont(9, FW_NORMAL);
+    g_fontSection = MakeFont(11, FW_BOLD);
+
+    g_iconBig = (HICON)LoadImageW(hInstance, MAKEINTRESOURCEW(101), IMAGE_ICON, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), 0);
+    g_iconSmall = (HICON)LoadImageW(hInstance, MAKEINTRESOURCEW(101), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
+
+    RebuildToneWavs();
+
+    if (g_cfg.switched && g_cfg.normalW > 0 && g_cfg.normalH > 0) {
+        g_switched = true;
+        g_normalValid = true;
+        g_normalW = g_cfg.normalW;
+        g_normalH = g_cfg.normalH;
+        g_normalHz = g_cfg.normalHz;
+    }
+
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = hInstance;
+    wc.hIcon = g_iconBig;
+    wc.hIconSm = g_iconSmall;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = nullptr;
+    wc.lpszClassName = L"DgvaMain";
+    if (!RegisterClassExW(&wc)) return 1;
+
+    // 下拉箭头覆盖层窗口类
+    WNDCLASSEXW wc3{};
+    wc3.cbSize = sizeof(wc3);
+    wc3.lpfnWndProc = ArrowProc;
+    wc3.hInstance = hInstance;
+    wc3.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc3.hbrBackground = nullptr;
+    wc3.lpszClassName = L"DhArrow";
+    RegisterClassExW(&wc3);
+
+    // 打赏二维码窗口的窗口类
+    WNDCLASSEXW wc2{};
+    wc2.cbSize = sizeof(wc2);
+    wc2.style = CS_HREDRAW | CS_VREDRAW;
+    wc2.lpfnWndProc = RewardWndProc;
+    wc2.hInstance = hInstance;
+    wc2.hIcon = g_iconBig;
+    wc2.hIconSm = g_iconSmall;
+    wc2.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc2.hbrBackground = CreateSolidBrush(RGB(255, 255, 255));
+    wc2.lpszClassName = L"DeltaGameHelperRewardWnd";
+    RegisterClassExW(&wc2);
+
+    // 无边框窗口（自绘标题栏：可拖动，右侧自绘最小化/关闭）
+    DWORD style = WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU | WS_CLIPCHILDREN;
+    int ww = S(920), wh = S(620);
+    int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+    std::wstring title = std::wstring(kAppTitle) + L" " + kVersion;
+    HWND hwnd = CreateWindowExW(WS_EX_APPWINDOW, L"DgvaMain", title.c_str(), style,
+        (sw - ww) / 2, (sh - wh) / 2, ww, wh, nullptr, nullptr, hInstance, nullptr);
+    if (!hwnd) return 1;
+
+    SaveConfig(); // 首次运行写出一份默认配置
+
+    if (g_cfg.gameExe.empty() || !PathExists(g_cfg.gameExe)) g_pendingDetect = true;
+
+    AddTray();
+    ShowWindow(hwnd, minimized ? SW_HIDE : (nCmdShow ? nCmdShow : SW_SHOW));
+    UpdateWindow(hwnd);
+
+    SetTimer(hwnd, TIMER_TICK, 1000, nullptr);
+    g_altHook = SetWindowsHookExW(WH_KEYBOARD_LL, AltHookProc, hInstance, 0);
+    if (!g_altHook) Log(L"Alt 防卡：键盘钩子安装失败，该功能不可用。");
+    ApplyAltTimer();   // Alt 防卡开启时才启 10ms 定时器（关着就不必 100Hz 空转）
+
+    RegisterHotkeyFromConfig();
+    if (g_cfg.autoMode) SetTimer(hwnd, VTIMER_AUTO, 1000, nullptr);
+    if (g_cfg.masterEnabled && g_cfg.voiceEnabled && !g_cfg.autoMode && g_cfg.startOnLaunch) StartWorker();
+
+    MSG m;
+    while (GetMessageW(&m, nullptr, 0, 0) > 0) {
+        TranslateMessage(&m);
+        DispatchMessageW(&m);
+    }
+
+    if (g_altHook) { UnhookWindowsHookEx(g_altHook); g_altHook = nullptr; }
+    RemoveTray();
+    Gdiplus::GdiplusShutdown(gdiToken);
+    CoUninitialize();
+    return 0;
+}

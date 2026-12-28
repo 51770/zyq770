@@ -1,0 +1,1074 @@
+// ---------------------------------------------------------------- 字符串工具
+static std::string WToU8(const std::wstring &w) {
+    if (w.empty()) return std::string();
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    std::string s((size_t)n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), &s[0], n, nullptr, nullptr);
+    return s;
+}
+static std::wstring U8ToW(const std::string &s) {
+    if (s.empty()) return std::wstring();
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
+    std::wstring w((size_t)n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), &w[0], n);
+    return w;
+}
+static std::wstring VTrimW(const std::wstring &s) {
+    size_t a = 0, b = s.size();
+    while (a < b && (s[a] == L' ' || s[a] == L'\t' || s[a] == L'\r' || s[a] == L'\n')) ++a;
+    while (b > a && (s[b - 1] == L' ' || s[b - 1] == L'\t' || s[b - 1] == L'\r' || s[b - 1] == L'\n')) --b;
+    return s.substr(a, b - a);
+}
+static std::wstring ToLowerW(std::wstring s) {
+    for (auto &c : s) if (c >= L'A' && c <= L'Z') c = (wchar_t)(c - L'A' + L'a');
+    return s;
+}
+// 从 vosk 返回的 JSON 中抓字符串字段（非严格解析，够用）
+static std::wstring ExtractJsonField(const char *js, const char *key) {
+    if (!js) return L"";
+    std::string pat = std::string("\"") + key + "\"";
+    const char *p = strstr(js, pat.c_str());
+    if (!p) return L"";
+    p = strchr(p + pat.size(), ':');
+    if (!p) return L"";
+    p = strchr(p, '"');
+    if (!p) return L"";
+    ++p;
+    std::string out;
+    while (*p && *p != '"') {
+        if (*p == '\\' && p[1]) {
+            ++p;
+            if (*p == 'u') { out += "\\u"; }
+            else { out += *p; }
+        } else out += *p;
+        ++p;
+    }
+    return U8ToW(out);
+}
+static std::wstring FmtTime(const SYSTEMTIME &st) {
+    wchar_t b[32];
+    swprintf(b, 32, L"%02d:%02d:%02d", st.wHour, st.wMinute, st.wSecond);
+    return b;
+}
+static std::wstring NowTime() {
+    SYSTEMTIME st; GetLocalTime(&st);
+    return FmtTime(st);
+}
+
+// ---------------------------------------------------------------- 拼音/匹配
+static void InitPinyin() {
+    const wchar_t *p = kPinyinData;
+    while (*p) {
+        const wchar_t *nl = wcschr(p, L'\n');
+        const wchar_t *end = nl ? nl : p + wcslen(p);
+        const wchar_t *eq = wcschr(p, L'=');
+        if (eq && eq < end) {
+            std::wstring py(eq + 1, end);
+            g_py[*p] = py;
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+}
+static std::wstring PinyinOf(const std::wstring &norm) {
+    std::wstring out;
+    out.reserve(norm.size() * 4);
+    for (wchar_t c : norm) {
+        auto it = g_py.find(c);
+        if (it != g_py.end()) out += it->second;
+    }
+    return out;
+}
+static bool IsCjk(wchar_t c) {
+    return (c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3400 && c <= 0x4DBF) || (c >= 0xF900 && c <= 0xFAFF);
+}
+static std::wstring NormalizeText(const std::wstring &s) {
+    std::wstring out;
+    out.reserve(s.size());
+    for (wchar_t c : s) {
+        if (IsCjk(c)) out += c;
+        else if (c >= L'a' && c <= L'z') out += c;
+        else if (c >= L'0' && c <= L'9') out += c;
+        else if (c >= L'A' && c <= L'Z') out += (wchar_t)(c - L'A' + L'a');
+    }
+    return out;
+}
+static int EditDist(const wchar_t *a, int na, const wchar_t *b, int nb) {
+    static int d[256];
+    if (na > 250 || nb > 250) return 999;
+    for (int j = 0; j <= nb; ++j) d[j] = j;
+    for (int i = 1; i <= na; ++i) {
+        int prev = d[0];
+        d[0] = i;
+        for (int j = 1; j <= nb; ++j) {
+            int cur = d[j];
+            int cost = (a[i - 1] == b[j - 1]) ? 0 : 1;
+            int v = std::min(std::min(d[j] + 1, d[j - 1] + 1), prev + cost);
+            d[j] = v;
+            prev = cur;
+        }
+    }
+    return d[nb];
+}
+static bool MatchText(const std::wstring &norm, const std::wstring &kwNorm, bool fuzzy) {
+    if (norm.empty() || kwNorm.empty()) return false;
+    if (norm.find(kwNorm) != std::wstring::npos) return true;
+    if (!fuzzy) return false;
+    std::wstring kp = PinyinOf(kwNorm);
+    if (kp.empty()) return false;
+    std::wstring tp = PinyinOf(norm);
+    if (tp.empty()) return false;
+    if (tp.find(kp) != std::wstring::npos) return true;
+    int klen = (int)kp.size();
+    int tol = (klen >= 5) ? 1 : 0;
+    int tlen = (int)tp.size();
+    for (int len = std::max(1, klen - 1); len <= klen + 1; ++len) {
+        for (int i = 0; i + len <= tlen; ++i) {
+            if (EditDist(tp.c_str() + i, len, kp.c_str(), klen) <= tol) return true;
+        }
+    }
+    return false;
+}
+// 用预处理好的关键词做匹配（kwPy 已缓存，文本拼音 tp 惰性计算一次供多个关键词复用）
+static bool MatchOnePrepared(const std::wstring &norm, const std::wstring &kwNorm, const std::wstring &kwPy,
+                             std::wstring &tp, bool &tpReady, bool fuzzy) {
+    if (norm.empty() || kwNorm.empty()) return false;
+    if (norm.find(kwNorm) != std::wstring::npos) return true;
+    if (!fuzzy || kwPy.empty()) return false;
+    if (!tpReady) { tp = PinyinOf(norm); tpReady = true; }
+    if (tp.empty()) return false;
+    if (tp.find(kwPy) != std::wstring::npos) return true;
+    int klen = (int)kwPy.size();
+    int tol = (klen >= 5) ? 1 : 0;
+    int tlen = (int)tp.size();
+    for (int len = std::max(1, klen - 1); len <= klen + 1; ++len) {
+        for (int i = 0; i + len <= tlen; ++i) {
+            if (EditDist(tp.c_str() + i, len, kwPy.c_str(), klen) <= tol) return true;
+        }
+    }
+    return false;
+}
+static std::vector<std::wstring> SplitKeywords(const std::wstring &s) {
+    std::vector<std::wstring> out;
+    std::wstring cur;
+    for (wchar_t c : s) {
+        if (c == L',' || c == 0xFF0C || c == 0x3001 || c == L';' || c == 0xFF1B ||
+            c == L' ' || c == L'\t' || c == L'\r' || c == L'\n' || c == L'/' || c == L'|') {
+            if (!cur.empty()) { out.push_back(cur); cur.clear(); }
+        } else cur += c;
+    }
+    if (!cur.empty()) out.push_back(cur);
+    return out;
+}
+
+// ---------------------------------------------------------------- 键名解析/发送
+struct KeyTap {
+    bool valid = false;
+    bool isMouse = false;
+    int mouse = 0; // 1=左 2=右 3=中 4=x1 5=x2
+    WORD vk = 0;
+    bool modCtrl = false, modShift = false, modAlt = false;
+};
+static bool IsExtVk(WORD vk) {
+    switch (vk) {
+        case VK_LEFT: case VK_RIGHT: case VK_UP: case VK_DOWN:
+        case VK_INSERT: case VK_DELETE: case VK_HOME: case VK_END:
+        case VK_PRIOR: case VK_NEXT: case VK_RCONTROL: case VK_RMENU:
+        case VK_DIVIDE: case VK_NUMLOCK: case VK_LWIN: case VK_RWIN:
+        case VK_APPS: case VK_SNAPSHOT:
+            return true;
+        default: return false;
+    }
+}
+static WORD VkFromName(const std::wstring &n) {
+    if (n.empty()) return 0;
+    if (n.size() == 1) {
+        wchar_t c = n[0];
+        if (c >= L'a' && c <= L'z') return (WORD)(c - L'a' + L'A');
+        if (c >= L'0' && c <= L'9') return (WORD)c;
+        switch (c) {
+            case L'-': return VK_OEM_MINUS;
+            case L'=': return VK_OEM_PLUS;
+            case L'[': return VK_OEM_4;
+            case L']': return VK_OEM_6;
+            case L'\\': return VK_OEM_5;
+            case L';': return VK_OEM_1;
+            case L'\'': return VK_OEM_7;
+            case L',': return VK_OEM_COMMA;
+            case L'.': return VK_OEM_PERIOD;
+            case L'/': return VK_OEM_2;
+            case L'`': return VK_OEM_3;
+        }
+        return 0;
+    }
+    if (n.size() >= 2 && n[0] == L'f') {
+        wchar_t *end = nullptr;
+        long v = wcstol(n.c_str() + 1, &end, 10);
+        if (end && *end == 0 && v >= 1 && v <= 24) return (WORD)(VK_F1 + v - 1);
+    }
+    if (n == L"plus" || n == L"add") return VK_OEM_PLUS;
+    if (n == L"minus" || n == L"subtract") return VK_OEM_MINUS;
+    if (n == L"space" || n == L"空格") return VK_SPACE;
+    if (n == L"enter" || n == L"return" || n == L"回车") return VK_RETURN;
+    if (n == L"tab") return VK_TAB;
+    if (n == L"esc" || n == L"escape") return VK_ESCAPE;
+    if (n == L"backspace" || n == L"bs") return VK_BACK;
+    if (n == L"del" || n == L"delete") return VK_DELETE;
+    if (n == L"ins" || n == L"insert") return VK_INSERT;
+    if (n == L"home") return VK_HOME;
+    if (n == L"end") return VK_END;
+    if (n == L"pgup" || n == L"pageup") return VK_PRIOR;
+    if (n == L"pgdn" || n == L"pagedown") return VK_NEXT;
+    if (n == L"up") return VK_UP;
+    if (n == L"down") return VK_DOWN;
+    if (n == L"left") return VK_LEFT;
+    if (n == L"right") return VK_RIGHT;
+    if (n == L"caps" || n == L"capslock") return VK_CAPITAL;
+    if (n == L"shift") return VK_SHIFT;
+    if (n == L"ctrl" || n == L"control") return VK_CONTROL;
+    if (n == L"alt" || n == L"menu") return VK_MENU;
+    if (n == L"win") return VK_LWIN;
+    if (n == L"print" || n == L"prtsc" || n == L"printscreen") return VK_SNAPSHOT;
+    return 0;
+}
+static KeyTap ParseKey(const std::wstring &raw) {
+    KeyTap k;
+    std::wstring s = ToLowerW(VTrimW(raw));
+    if (s.empty()) return k;
+
+    std::wstring low = s;
+    if (low == L"mouse_left" || low == L"mouse_l" || low == L"lmb" || low == L"mouse1") { k.isMouse = true; k.mouse = 1; k.valid = true; return k; }
+    if (low == L"mouse_right" || low == L"mouse_r" || low == L"rmb" || low == L"mouse2") { k.isMouse = true; k.mouse = 2; k.valid = true; return k; }
+    if (low == L"mouse_middle" || low == L"mouse_mid" || low == L"mmb" || low == L"mouse3") { k.isMouse = true; k.mouse = 3; k.valid = true; return k; }
+    if (low == L"mouse_x1" || low == L"mouse4" || low == L"xbutton1" || low == L"mouse_back") { k.isMouse = true; k.mouse = 4; k.valid = true; return k; }
+    if (low == L"mouse_x2" || low == L"mouse5" || low == L"xbutton2" || low == L"mouse_forward") { k.isMouse = true; k.mouse = 5; k.valid = true; return k; }
+
+    // 按 + 拆分
+    std::vector<std::wstring> parts;
+    std::wstring cur;
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == L'+') {
+            if (cur.empty()) {
+                // "+" 本身
+                parts.push_back(L"+");
+            } else {
+                parts.push_back(cur);
+                cur.clear();
+            }
+        } else cur += s[i];
+    }
+    if (!cur.empty()) parts.push_back(cur);
+    if (parts.empty()) return k;
+
+    WORD mainVk = 0;
+    for (auto &part : parts) {
+        std::wstring t = VTrimW(part);
+        if (t.empty()) continue;
+        if (t == L"ctrl" || t == L"control") { k.modCtrl = true; continue; }
+        if (t == L"shift") { k.modShift = true; continue; }
+        if (t == L"alt" || t == L"menu") { k.modAlt = true; continue; }
+        if (t == L"+") { mainVk = VK_OEM_PLUS; continue; }
+        WORD vk = VkFromName(t);
+        if (vk) mainVk = vk;
+    }
+    if (!mainVk) return k;
+    k.vk = mainVk;
+    k.valid = true;
+    return k;
+}
+// 按住时长：每次 80~120ms 随机（v1.5 起不可自定义）
+static int RandHoldMs() {
+    static thread_local std::mt19937 rng((unsigned)(GetTickCount64() & 0xFFFFFFFFu) ^ (unsigned)(GetCurrentThreadId() * 2654435761u));
+    std::uniform_int_distribution<int> d(80, 120);
+    return d(rng);
+}
+// 发送一次按键/鼠标点击；返回是否全部注入成功（失败时 errOut 带回 GetLastError，holdUsed 带回本次随机按住时长）
+static bool SendKeyTap(const KeyTap &k, DWORD *errOut, int *holdUsed = nullptr) {
+    if (errOut) *errOut = 0;
+    if (!k.valid) return false;
+    int holdMs = RandHoldMs();
+    if (holdUsed) *holdUsed = holdMs;
+
+    auto mkin = [](WORD vk, bool down) {
+        INPUT in{};
+        in.type = INPUT_KEYBOARD;
+        in.ki.wVk = 0;
+        in.ki.wScan = (WORD)MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+        in.ki.dwFlags = KEYEVENTF_SCANCODE | (down ? 0 : KEYEVENTF_KEYUP) |
+                        (IsExtVk(vk) ? KEYEVENTF_EXTENDEDKEY : 0);
+        return in;
+    };
+    auto send = [&](const std::vector<INPUT> &v) -> bool {
+        if (v.empty()) return true;
+        UINT n = SendInput((UINT)v.size(), const_cast<INPUT *>(v.data()), sizeof(INPUT));
+        if (n != (UINT)v.size()) { if (errOut) *errOut = GetLastError(); return false; }
+        return true;
+    };
+
+    if (k.isMouse) {
+        std::vector<INPUT> pre;
+        if (k.modCtrl) pre.push_back(mkin(VK_CONTROL, true));
+        if (k.modShift) pre.push_back(mkin(VK_SHIFT, true));
+        if (k.modAlt) pre.push_back(mkin(VK_MENU, true));
+        INPUT mid{};
+        mid.type = INPUT_MOUSE;
+        switch (k.mouse) {
+            case 1: mid.mi.dwFlags = MOUSEEVENTF_LEFTDOWN; break;
+            case 2: mid.mi.dwFlags = MOUSEEVENTF_RIGHTDOWN; break;
+            case 3: mid.mi.dwFlags = MOUSEEVENTF_MIDDLEDOWN; break;
+            case 4: mid.mi.dwFlags = MOUSEEVENTF_XDOWN; mid.mi.mouseData = XBUTTON1; break;
+            case 5: mid.mi.dwFlags = MOUSEEVENTF_XDOWN; mid.mi.mouseData = XBUTTON2; break;
+        }
+        INPUT rel{};
+        rel.type = INPUT_MOUSE;
+        switch (k.mouse) {
+            case 1: rel.mi.dwFlags = MOUSEEVENTF_LEFTUP; break;
+            case 2: rel.mi.dwFlags = MOUSEEVENTF_RIGHTUP; break;
+            case 3: rel.mi.dwFlags = MOUSEEVENTF_MIDDLEUP; break;
+            case 4: rel.mi.dwFlags = MOUSEEVENTF_XUP; rel.mi.mouseData = XBUTTON1; break;
+            case 5: rel.mi.dwFlags = MOUSEEVENTF_XUP; rel.mi.mouseData = XBUTTON2; break;
+        }
+        std::vector<INPUT> post;
+        if (k.modAlt) post.push_back(mkin(VK_MENU, false));
+        if (k.modShift) post.push_back(mkin(VK_SHIFT, false));
+        if (k.modCtrl) post.push_back(mkin(VK_CONTROL, false));
+
+        std::vector<INPUT> midv(1, mid), relv(1, rel);
+        bool ok = send(pre) && send(midv);
+        Sleep(holdMs);
+        ok = send(relv) && ok;
+        ok = send(post) && ok;
+        return ok;
+    }
+
+    std::vector<INPUT> down;
+    if (k.modCtrl) down.push_back(mkin(VK_CONTROL, true));
+    if (k.modShift) down.push_back(mkin(VK_SHIFT, true));
+    if (k.modAlt) down.push_back(mkin(VK_MENU, true));
+    down.push_back(mkin(k.vk, true));
+    std::vector<INPUT> up;
+    up.push_back(mkin(k.vk, false));
+    if (k.modAlt) up.push_back(mkin(VK_MENU, false));
+    if (k.modShift) up.push_back(mkin(VK_SHIFT, false));
+    if (k.modCtrl) up.push_back(mkin(VK_CONTROL, false));
+
+    bool ok = send(down);
+    Sleep(holdMs);
+    ok = send(up) && ok;
+    return ok;
+}
+
+// 当前进程是否以管理员（提升）权限运行
+static bool IsProcessElevated() {
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return false;
+    TOKEN_ELEVATION te{};
+    DWORD sz = sizeof(te);
+    bool ok = GetTokenInformation(tok, TokenElevation, &te, sz, &sz) && te.TokenIsElevated != 0;
+    CloseHandle(tok);
+    return ok;
+}
+// ---------------------------------------------------------------- 提示音（可调音量）
+// 生成内存 WAV：16bit / 单声道 / 44.1k，freqs[] 各响 durs[] 毫秒，音之间静音 gapMs
+static void BuildToneWav(std::vector<BYTE> &out, const int *freqs, const int *durs, int n, int gapMs, int volume) {
+    const int sr = 44100;
+    int vol = volume < 0 ? 0 : (volume > 100 ? 100 : volume);
+    double amp = 0.9 * vol / 100.0;
+    std::vector<short> pcm;
+    pcm.reserve(sr);
+    for (int i = 0; i < n; ++i) {
+        int ns = sr * durs[i] / 1000;
+        int fade = std::min(ns / 4, sr * 5 / 1000);
+        for (int s = 0; s < ns; ++s) {
+            double env = 1.0;
+            if (s < fade) env = (double)s / fade;
+            else if (s > ns - fade) env = (double)(ns - s) / fade;
+            double v = sin(2.0 * 3.14159265358979 * freqs[i] * s / sr) * env * amp;
+            pcm.push_back((short)(v * 32767.0));
+        }
+        if (i + 1 < n && gapMs > 0) pcm.insert(pcm.end(), (size_t)(sr * gapMs / 1000), 0);
+    }
+    DWORD dataBytes = (DWORD)(pcm.size() * 2);
+    out.resize(44 + dataBytes);
+    BYTE *p = out.data();
+    auto wr32 = [&](int off, DWORD v) { memcpy(p + off, &v, 4); };
+    auto wr16 = [&](int off, WORD v) { memcpy(p + off, &v, 2); };
+    memcpy(p, "RIFF", 4); wr32(4, 36 + dataBytes); memcpy(p + 8, "WAVE", 4);
+    memcpy(p + 12, "fmt ", 4); wr32(16, 16); wr16(20, 1); wr16(22, 1);
+    wr32(24, sr); wr32(28, sr * 2); wr16(32, 2); wr16(34, 16);
+    memcpy(p + 36, "data", 4); wr32(40, dataBytes);
+    memcpy(p + 44, pcm.data(), dataBytes);
+}
+static void RebuildToneWavs() {
+    PlaySoundW(nullptr, nullptr, 0);   // 先停掉正在播的提示音：下面会重建缓冲区，SND_MEMORY 还在播就悬空了
+    int vol;
+    { std::lock_guard<std::mutex> lk(g_cfgMu); vol = g_cfg.beepVolume; }
+    const int f1[1] = {1000}, d1[1] = {90};
+    const int f2[1] = {700}, d2[1] = {120};
+    const int f3[2] = {1000, 700}, d3[2] = {140, 170};
+    BuildToneWav(g_wavStart, f1, d1, 1, 0, vol);
+    BuildToneWav(g_wavEnd, f2, d2, 1, 0, vol);
+    BuildToneWav(g_wavPreview, f3, d3, 2, 240, vol);
+}
+static void PlayTone(const std::vector<BYTE> &wav) {
+    if (!wav.empty()) PlaySoundW((LPCWSTR)wav.data(), nullptr, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+}
+// ---------------------------------------------------------------- 前台进程
+// 把进程名列表（分号/逗号分隔，可带路径）拆成小写 basename 列表
+static std::vector<std::wstring> ParseProcsList(const std::wstring &procs) {
+    std::vector<std::wstring> out;
+    std::wstring list = procs;
+    for (auto &ch : list) if (ch == L',' || ch == 0xFF0C || ch == L'|' || ch == L'\n') ch = L';';
+    size_t start = 0;
+    while (start <= list.size()) {
+        size_t semi = list.find(L';', start);
+        std::wstring item = VTrimW(list.substr(start, semi == std::wstring::npos ? std::wstring::npos : semi - start));
+        if (!item.empty()) {
+            size_t sl = item.find_last_of(L"\\/");
+            if (sl != std::wstring::npos) item = item.substr(sl + 1);
+            out.push_back(ToLowerW(item));
+        }
+        if (semi == std::wstring::npos) break;
+        start = semi + 1;
+    }
+    return out;
+}
+static bool VoiceForegroundIsGame(const Config &c) {
+    std::vector<std::wstring> names = ParseProcsList(c.procs);
+    if (names.empty()) return true;
+    HWND fg = GetForegroundWindow();
+    if (!fg) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(fg, &pid);
+    if (!pid) return false;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return false;
+    WCHAR path[1024];
+    DWORD n = 1024;
+    bool ok = QueryFullProcessImageNameW(h, 0, path, &n) != 0;
+    CloseHandle(h);
+    if (!ok) return false;
+    const wchar_t *base = path;
+    for (const wchar_t *p = path; *p; ++p) if (*p == L'\\' || *p == L'/') base = p + 1;
+    std::wstring exe = ToLowerW(base);
+    for (auto &nm : names) if (nm == exe) return true;
+    return false;
+}
+// 遍历全部进程：三角洲是否在运行（自动检测用）
+static bool GameProcessPresent(const Config &c) {
+    std::vector<std::wstring> names = ParseProcsList(c.procs);
+    if (names.empty()) return false;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return false;
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    bool found = false;
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            std::wstring exe = ToLowerW(pe.szExeFile);
+            for (auto &nm : names) if (nm == exe) { found = true; break; }
+            if (found) break;
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return found;
+}
+// 自定义快捷键（ctrl+alt+f9 之类）→ 修饰键 + 主键
+static bool ParseHotkey(const std::wstring &raw, UINT &mods, UINT &vk) {
+    mods = 0; vk = 0;
+    std::wstring s = ToLowerW(VTrimW(raw));
+    if (s.empty()) return false;
+    std::vector<std::wstring> parts;
+    std::wstring cur;
+    for (wchar_t c : s) {
+        if (c == L'+') { if (!cur.empty()) { parts.push_back(cur); cur.clear(); } }
+        else cur += c;
+    }
+    if (!cur.empty()) parts.push_back(cur);
+    for (auto &part : parts) {
+        std::wstring t = VTrimW(part);
+        if (t.empty()) continue;
+        if (t == L"ctrl" || t == L"control") { mods |= MOD_CONTROL; continue; }
+        if (t == L"shift") { mods |= MOD_SHIFT; continue; }
+        if (t == L"alt" || t == L"menu") { mods |= MOD_ALT; continue; }
+        if (t == L"win" || t == L"super") { mods |= MOD_WIN; continue; }
+        WORD v = VkFromName(t);
+        if (v) vk = v;
+    }
+    return vk != 0;
+}
+
+// ---------------------------------------------------------------- 音频
+struct AudioIn {
+    HWAVEIN h = nullptr;
+    HANDLE evt = nullptr;
+    int rate = 0, ch = 0;
+    static const int NBUF = 8;
+    static const int MS_PER_BUF = 20;
+    WAVEHDR hdr[NBUF];
+    std::vector<BYTE> bufs[NBUF];
+    bool opened = false;
+};
+static bool OpenAudio(AudioIn &a, int devIndex, std::wstring &err) {
+    a.evt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!a.evt) { err = L"创建事件失败"; return false; }
+    static const int combos[][2] = {{16000, 1}, {48000, 1}, {44100, 1}, {48000, 2}, {44100, 2}};
+    bool ok = false;
+    for (auto &cb : combos) {
+        WAVEFORMATEX wf{};
+        wf.wFormatTag = WAVE_FORMAT_PCM;
+        wf.nChannels = (WORD)cb[1];
+        wf.nSamplesPerSec = (DWORD)cb[0];
+        wf.wBitsPerSample = 16;
+        wf.nBlockAlign = (WORD)(wf.nChannels * wf.wBitsPerSample / 8);
+        wf.nAvgBytesPerSec = wf.nSamplesPerSec * wf.nBlockAlign;
+        MMRESULT r = waveInOpen(&a.h, devIndex < 0 ? WAVE_MAPPER : (UINT)devIndex, &wf,
+                                (DWORD_PTR)a.evt, 0, CALLBACK_EVENT);
+        if (r == MMSYSERR_NOERROR) { a.rate = cb[0]; a.ch = cb[1]; ok = true; break; }
+    }
+    if (!ok) { err = L"无法打开麦克风（格式不被支持或设备被占用）"; return false; }
+    for (int i = 0; i < AudioIn::NBUF; ++i) {
+        size_t n = (size_t)(a.rate * AudioIn::MS_PER_BUF / 1000) * a.ch * 2;
+        a.bufs[i].resize(n);
+        a.hdr[i] = {};
+        a.hdr[i].lpData = (LPSTR)a.bufs[i].data();
+        a.hdr[i].dwBufferLength = (DWORD)n;
+        waveInPrepareHeader(a.h, &a.hdr[i], sizeof(WAVEHDR));
+        waveInAddBuffer(a.h, &a.hdr[i], sizeof(WAVEHDR));
+    }
+    waveInStart(a.h);
+    a.opened = true;
+    return true;
+}
+static void CloseAudio(AudioIn &a) {
+    if (a.h) {
+        waveInStop(a.h);
+        waveInReset(a.h);
+        for (int i = 0; i < AudioIn::NBUF; ++i) {
+            if (a.hdr[i].lpData) waveInUnprepareHeader(a.h, &a.hdr[i], sizeof(WAVEHDR));
+        }
+        waveInClose(a.h);
+        a.h = nullptr;
+    }
+    if (a.evt) { CloseHandle(a.evt); a.evt = nullptr; }
+    a.opened = false;
+}
+// 立体声/重采样 → 16k 单声道 16bit
+static void AppendDownsampled(const short *pcm, size_t nSamples, int ch, int rate, std::vector<short> &out) {
+    if (ch == 1 && rate == 16000) {
+        out.insert(out.end(), pcm, pcm + nSamples);
+        return;
+    }
+    size_t n = nSamples / (size_t)ch;
+    if (n < 2) return;
+    std::vector<float> mono(n);
+    for (size_t i = 0; i < n; ++i) {
+        float s = 0;
+        for (int c = 0; c < ch; ++c) s += pcm[i * ch + c];
+        mono[i] = s / ch;
+    }
+    double step = (double)rate / 16000.0;
+    double pos = 0.0;
+    while (pos + 1.0 < (double)n) {
+        size_t i = (size_t)pos;
+        double frac = pos - (double)i;
+        float v = (float)(mono[i] * (1.0 - frac) + mono[i + 1] * frac);
+        if (v > 32767.0f) v = 32767.0f;
+        if (v < -32768.0f) v = -32768.0f;
+        out.push_back((short)v);
+        pos += step;
+    }
+}
+
+// ---------------------------------------------------------------- WAV（自测用）
+static bool LoadWav16k(const std::wstring &path, std::vector<short> &out, std::wstring &info) {
+    FILE *f = _wfopen(path.c_str(), L"rb");
+    if (!f) return false;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz < 44) { fclose(f); return false; }
+    std::vector<char> bytes((size_t)sz);
+    fread(bytes.data(), 1, (size_t)sz, f);
+    fclose(f);
+    const char *d = bytes.data();
+    int rate = 0, ch = 0, bits = 0;
+    size_t dataOff = 0, dataLen = 0;
+    size_t i = 12;
+    while (i + 8 <= bytes.size()) {
+        uint32_t cs = 0;
+        memcpy(&cs, d + i + 4, 4);
+        if (!memcmp(d + i, "fmt ", 4) && cs >= 16) {
+            memcpy(&ch, d + i + 10, 2);
+            uint32_t sr; memcpy(&sr, d + i + 12, 4); rate = (int)sr;
+            memcpy(&bits, d + i + 22, 2);
+        } else if (!memcmp(d + i, "data", 4)) {
+            dataOff = i + 8;
+            dataLen = cs;
+            if (dataOff + dataLen > bytes.size()) dataLen = bytes.size() - dataOff;
+            break;
+        }
+        i += 8 + cs + (cs & 1);
+    }
+    if (!dataOff || bits != 16 || rate <= 0 || ch <= 0) return false;
+    const short *s = (const short *)(d + dataOff);
+    size_t n = dataLen / 2;
+    AppendDownsampled(s, n, ch, rate, out);
+    wchar_t b[64];
+    swprintf(b, 64, L"%d Hz %d ch", rate, ch);
+    info = b;
+    return true;
+}
+
+// ---------------------------------------------------------------- 识别线程
+static void UpdateRunUi();
+
+static void WorkerMain() {
+    SetCurrentDirectoryW(g_exeDir.c_str());
+    // worker 线程只读快照 g_snap（在 g_cfgMu 内读写），不直接读 UI 线程会改的 g_cfg
+    Config cfg;
+    { std::lock_guard<std::mutex> lk(g_cfgMu); cfg = g_snap; }
+
+    PostStatus(L"● 正在加载语音模型...");
+    std::string modelU8 = kModelRel;
+    VoskModel *model = vosk_model_new(modelU8.c_str());
+    if (!model) {
+        PostLog(L"模型加载失败：" + g_modelDir);
+        PostStatus(L"● 已停止：模型加载失败");
+        g_running = false;
+        g_workerAlive = false;
+        PostMessageW(g_hwnd, VWM_TRIGGER, 0, 0);
+        return;
+    }
+    vosk_set_log_level(-1);
+
+    if (!g_running) { vosk_model_free(model); g_workerAlive = false; return; }
+
+    AudioIn audio;
+    int micIdx = cfg.micIndex;
+    std::wstring err;
+    if (!OpenAudio(audio, micIdx, err)) {
+        PostLog(err);
+        PostStatus(L"● 已停止：" + err);
+        vosk_model_free(model);
+        g_running = false;
+        g_workerAlive = false;
+        PostMessageW(g_hwnd, VWM_TRIGGER, 0, 0);
+        return;
+    }
+
+    VoskRecognizer *rec = vosk_recognizer_new(model, 16000.0f);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); // 让游戏优先
+
+    PostLog(L"语音识别已就绪，麦克风：" + std::to_wstring(audio.rate) + L" Hz / " +
+            std::to_wstring(audio.ch) + L" 声道");
+    PostStatus(L"● 监听中");
+
+    std::vector<short> pending;
+    pending.reserve(16000);
+    std::wstring lastPartialNorm;
+    int utteranceId = 0;      // 语音段号：每出一句 final 后 +1
+    int hitUtterance = -1;    // 倒计时模式：已命中过的段落号（同一段语音只算一次）
+    std::wstring cachedKwRaw;
+    struct KPrep { std::wstring norm; std::wstring py; };
+    std::vector<KPrep> kwPrep;
+    unsigned long long lastHeardPost = 0;
+    unsigned long long lastSpeechTick = GetTickCount64();
+    unsigned long long lastRebuildTick = GetTickCount64();
+
+    auto handleText = [&](const std::wstring &text, bool isFinal) {
+        if (text.empty()) return;
+        lastSpeechTick = GetTickCount64();
+        std::wstring norm = NormalizeText(text);
+        if (norm.empty()) return;
+        if (!isFinal && norm == lastPartialNorm) return; // 同样的 partial 不重复判
+        if (!isFinal) lastPartialNorm = norm;
+
+        unsigned long long tnow = GetTickCount64();
+        if (isFinal || tnow - lastHeardPost >= 250) { // 界面「最近识别」刷新节流
+            lastHeardPost = tnow;
+            PostHeard(text);
+        }
+
+        Config c;
+        { std::lock_guard<std::mutex> lk(g_cfgMu); c = g_snap; }
+        if (!c.voiceEnabled || !c.masterEnabled) return; // 总开关关闭：不触发
+
+        // 关键词预处理缓存：只有关键词改动时才重新拆分 / 归一化 / 转拼音
+        if (c.keywords != cachedKwRaw) {
+            cachedKwRaw = c.keywords;
+            kwPrep.clear();
+            for (auto &kw : SplitKeywords(c.keywords)) {
+                KPrep kp;
+                kp.norm = NormalizeText(kw);
+                if (!kp.norm.empty()) {
+                    kp.py = PinyinOf(kp.norm);
+                    kwPrep.push_back(std::move(kp));
+                }
+            }
+        }
+        bool hit = false;
+        std::wstring tp;
+        bool tpReady = false;
+        for (auto &kp : kwPrep) {
+            if (MatchOnePrepared(norm, kp.norm, kp.py, tp, tpReady, c.fuzzy)) { hit = true; break; }
+        }
+        if (!hit) return;
+
+        // 命中
+        if (c.onlyGame && !VoiceForegroundIsGame(c)) {
+            static unsigned long long lastIgnoredLog = 0;
+            if (tnow - lastIgnoredLog > 5000) {
+                lastIgnoredLog = tnow;
+                PostLog(L"识别到关键词，但前台不是三角洲（已忽略）：" + text);
+            }
+            return;
+        }
+        KeyTap kt = ParseKey(c.key);
+        if (!kt.valid) {
+            PostLog(L"按键设置无效：" + c.key);
+            return;
+        }
+        if (c.triggerMode == 1) {
+            // 倒计时确认模式：同一段语音只算一次；本轮结束（触发/超时）后，下一句话立刻可以再开始倒计时
+            if (hitUtterance == utteranceId) return;
+            hitUtterance = utteranceId;
+            if (g_cdActive.load()) return;   // 已经在倒计时中：不重置、也不再重复写日志
+            PostLog(L"识别到「" + text + L"」→ 开始 " + std::to_wstring(c.confirmSec) + L" 秒倒计时（按鼠标左键触发）");
+            PostMessageW(g_hwnd, VWM_COUNTDOWN, 0, 0);
+            return;
+        }
+        unsigned long long now = tnow;
+        if (now - g_lastTriggerTick.load() < (unsigned long long)std::max(0, c.cooldownMs)) return;
+        DWORD err = 0;
+        int holdUsed = 0;
+        bool ok = SendKeyTap(kt, &err, &holdUsed);
+        if (!ok) {
+            PostLog(L"识别到「" + text + L"」，但按键注入失败（错误码 " + std::to_wstring(err) +
+                    L"）—— 若游戏以管理员身份运行，请以管理员身份运行本程序");
+            return;
+        }
+        g_lastTriggerTick = now;
+        g_lastTriggerEpoch = (long long)time(nullptr);
+        g_triggers.fetch_add(1);
+        wchar_t buf[256];
+        swprintf(buf, 256, L"识别到「%ls」→ 触发按键 %ls（按住 %dms）", text.c_str(), c.key.c_str(), holdUsed);
+        PostLog(buf);
+        PostMessageW(g_hwnd, VWM_TRIGGER, 0, 0);
+    };
+
+    while (g_running) {
+        DWORD w = WaitForSingleObject(audio.evt, 200);
+        (void)w;
+
+        // 取走完成的缓冲，并立刻重新投递
+        for (int i = 0; i < AudioIn::NBUF; ++i) {
+            if (audio.hdr[i].dwFlags & WHDR_DONE) {
+                DWORD bytes = audio.hdr[i].dwBytesRecorded;
+                if (bytes > 0) {
+                    AppendDownsampled((const short *)audio.hdr[i].lpData, bytes / 2,
+                                      audio.ch, audio.rate, pending);
+                }
+                audio.hdr[i].dwFlags &= ~WHDR_DONE;
+                audio.hdr[i].dwBytesRecorded = 0;
+                if (g_running) waveInAddBuffer(audio.h, &audio.hdr[i], sizeof(WAVEHDR));
+            }
+        }
+
+        while (pending.size() >= 800 && g_running) {   // 50ms 一块，更低延迟
+            int r = vosk_recognizer_accept_waveform(rec, (const char *)pending.data(), 800 * 2);
+            pending.erase(pending.begin(), pending.begin() + 800);
+            if (r == 1) {
+                std::wstring finalText = ExtractJsonField(vosk_recognizer_result(rec), "text");
+                lastPartialNorm.clear();
+                handleText(finalText, true);
+                ++utteranceId; // 这句结束了，下一段语音可以重新算命中
+            } else if (r == 0) {
+                std::wstring partial = ExtractJsonField(vosk_recognizer_partial_result(rec), "partial");
+                handleText(partial, false);
+            } else {
+                // 识别器异常，重置
+                vosk_recognizer_reset(rec);
+                pending.clear();
+            }
+        }
+
+        // 定期重建识别器：Vosk 在持续解码时内存会一直涨（实测约 0.5MB/s），
+        // 每 60 秒重建一次（只在最近 1.5 秒内没有说话文本的空档做，避免打断正在说的那句）内存就稳住了
+        unsigned long long rbNow = GetTickCount64();
+        if (g_running && rbNow - lastRebuildTick >= 60000ULL && rbNow - lastSpeechTick >= 1500ULL) {
+            VoskRecognizer *nr = vosk_recognizer_new(model, 16000.0f);   // 先建新的，失败就继续用旧的
+            if (nr) { vosk_recognizer_free(rec); rec = nr; }
+            pending.clear();
+            lastRebuildTick = rbNow;
+            lastPartialNorm.clear();
+        }
+    }
+
+    CloseAudio(audio);
+    vosk_recognizer_free(rec);
+    vosk_model_free(model);
+    g_running = false;
+    g_workerAlive = false;
+    PostMessageW(g_hwnd, VWM_TRIGGER, 0, 0);
+}
+
+static void StopCountdown();
+
+static void StartWorker() {
+    if (g_running) return;
+    // 上一次的 worker 还没退干净：已经退出的直接回收（join 立即返回）；
+    // 还在收尾的（关麦/释放模型）就记下来，等它退完由 ReapWorker 自动开始，不阻塞 UI 线程
+    if (g_worker.joinable()) {
+        if (g_workerAlive.load()) { g_startPending = true; UpdateVoiceStatus(); return; }
+        g_worker.join();
+    }
+    g_startPending = false;
+    g_running = true;
+    g_workerAlive = true;
+    g_triggers = 0;
+    g_lastTriggerEpoch = 0;
+    g_lastTriggerTick = 0;
+    g_worker = std::thread(WorkerMain);
+    UpdateVoiceStatus();
+}
+// 停止：只置标志，不等线程（join 放在 ReapWorker 里，等 worker 自己跑完再回收），
+// 这样 UI 线程不会因为模型加载/释放被卡住（也就不会拖到键盘钩子的超时）
+static void StopWorker() {
+    StopCountdown();
+    g_startPending = false;
+    if (!g_running && !g_worker.joinable()) return;
+    g_running = false;
+    UpdateVoiceStatus();
+}
+// worker 已退出时把它 join 回来（此时 join 立即返回，不阻塞）
+static void ReapWorker() {
+    if (g_worker.joinable() && !g_workerAlive.load()) {
+        g_worker.join();
+        g_running = false;
+        if (g_startPending) { g_startPending = false; StartWorker(); }
+    }
+}
+// 退出程序时用：等 worker 真正结束（此时界面已经要关了，等一下没关系）
+static void StopWorkerAndWait() {
+    StopCountdown();
+    g_startPending = false;
+    g_running = false;
+    if (g_worker.joinable()) g_worker.join();
+    g_workerAlive = false;
+}
+// ---------------------------------------------------------------- 倒计时确认模式
+static void StopCountdown() {
+    if (!g_cdActive) return;
+    g_cdActive = false;
+    KillTimer(g_hwnd, VTIMER_COUNTDOWN);
+    timeEndPeriod(1);
+}
+static void StartCountdown() {
+    if (g_cdActive) return; // 倒计时中再次听到关键词：不重置
+    Config c;
+    { std::lock_guard<std::mutex> lk(g_cfgMu); c = g_cfg; }
+    if (!c.voiceEnabled || !c.masterEnabled || c.triggerMode != 1) return;
+    g_cdActive = true;
+    g_cdStart = GetTickCount64();
+    g_cdTotalMs = c.confirmSec * 1000;
+    g_cdTriggerCount = 0;
+    g_cdLeftWasDown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0; // 开始时就按着不算一次
+    PlayTone(g_wavStart);   // 倒计时开始：滴一声
+    timeBeginPeriod(1);     // 倒计时期间系统定时器精度提到 1ms，左键响应更及时
+    SetTimer(g_hwnd, VTIMER_COUNTDOWN, 20, nullptr);
+    UpdateVoiceStatus();
+}
+static void CountdownTick() {
+    if (!g_cdActive) return;
+    Config c;
+    { std::lock_guard<std::mutex> lk(g_cfgMu); c = g_cfg; }
+    if (!c.voiceEnabled || !c.masterEnabled) { StopCountdown(); UpdateVoiceStatus(); return; }
+    if (c.triggerMode != 1) { StopCountdown(); UpdateVoiceStatus(); return; }   // 改成「立即触发」后不再倒计时、也不响提示音
+    int elapsed = (int)(GetTickCount64() - g_cdStart);
+    if (elapsed >= g_cdTotalMs) {
+        StopCountdown();
+        PlayTone(g_wavEnd);
+        if (c.cdRepeat && g_cdTriggerCount > 0)
+            PostLog(L"倒计时结束（本轮共触发 " + std::to_wstring(g_cdTriggerCount) + L" 次）");
+        else
+            PostLog(L"倒计时结束，未按鼠标左键，本次不触发");
+        UpdateVoiceStatus();
+        return;
+    }
+    bool down = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+    bool justPressed = down && !g_cdLeftWasDown; // 按下沿：松开后再按才算新的一次
+    g_cdLeftWasDown = down;
+    if (!justPressed) return;
+    if (c.onlyGame && !VoiceForegroundIsGame(c)) return; // 左键是在别的窗口点的，不算，继续倒计时
+    bool repeat = (c.cdRepeat == 1);
+    if (!repeat) StopCountdown(); // 默认：本轮结束，下一句关键词立刻开始新一轮
+    // 按左键触发时不播提示音：结束提示音只在倒计时到点结束的那一刻响一次（可反复触发时反复按也不响）
+    KeyTap kt = ParseKey(c.key);
+    if (!kt.valid) {
+        PostLog(L"按键设置无效：" + c.key);
+        UpdateVoiceStatus();
+        return;
+    }
+    DWORD err = 0;
+    int holdUsed = 0;
+    if (!SendKeyTap(kt, &err, &holdUsed)) {
+        PostLog(L"按键注入失败（错误码 " + std::to_wstring(err) + L"）—— 若游戏以管理员身份运行，请以管理员身份运行本程序");
+    } else {
+        g_lastTriggerTick = GetTickCount64();
+        g_lastTriggerEpoch = (long long)time(nullptr);
+        g_triggers.fetch_add(1);
+        ++g_cdTriggerCount;
+        PostLog(L"倒计时内按下鼠标左键 → 触发按键 " + c.key + L"（按住 " + std::to_wstring(holdUsed) + L"ms）");
+    }
+    UpdateVoiceStatus();
+}
+
+static void ToggleWorker() {
+    {
+        bool en = true;
+        { std::lock_guard<std::mutex> lk(g_cfgMu); en = g_cfg.voiceEnabled; }
+        if (!en && !g_running) {
+            Log(L"语音助手已停用：请先勾选「启用语音助手」");
+            UpdateVoiceStatus();
+            return;
+        }
+    }
+    if (g_running || g_startPending) {
+        StopWorker();                            // 内含 g_startPending = false
+        if (g_cfg.autoMode) g_userPaused = true; // 自动模式下手动停止：暂停到游戏退出
+    } else {
+        ApplyUiToConfig();
+        SaveConfig();
+        g_userPaused = false;
+        StartWorker();
+    }
+    UpdateVoiceStatus();
+}
+
+static void RegisterHotkeyFromConfig() {
+    if (g_hotkeyRegistered) { UnregisterHotKey(g_hwnd, 1); g_hotkeyRegistered = false; }
+    Config c;
+    { std::lock_guard<std::mutex> lk(g_cfgMu); c = g_cfg; }
+    std::wstring hk = VTrimW(c.hotkey);
+    if (hk.empty()) return;
+    UINT mods = 0, vk = 0;
+    if (!ParseHotkey(hk, mods, vk)) { PostLog(L"快捷键无效（示例：ctrl+alt+f9）：" + hk); return; }
+    if (RegisterHotKey(g_hwnd, 1, mods | MOD_NOREPEAT, vk)) g_hotkeyRegistered = true;
+    else PostLog(L"快捷键注册失败（可能被其它程序占用）：" + hk);
+}
+
+// 自动检测：三角洲进程出现 → 等 N 秒 → 开始监听；进程消失 → 停止监听
+static void AutoTick() {
+    Config c;
+    { std::lock_guard<std::mutex> lk(g_cfgMu); c = g_cfg; }
+    if (!c.voiceEnabled || !c.masterEnabled) { // 总开关/语音开关关闭：不检测，若在监听则停掉
+        if (g_running || g_worker.joinable()) StopWorker();
+        g_gamePresent = false;
+        return;
+    }
+    if (!c.autoMode) return;
+    bool present = GameProcessPresent(c);
+    unsigned long long now = GetTickCount64();
+    if (present && !g_gamePresent) {
+        g_gameSeenAt = now;
+        g_userPaused = false;
+        PostLog(L"检测到三角洲进程，将在 " + std::to_wstring(c.autoDelaySec) + L" 秒后开始监听");
+    }
+    if (!present && g_gamePresent) {
+        if (g_running || g_worker.joinable()) StopWorker();
+        g_userPaused = false;
+        PostLog(L"三角洲已退出，已停止监听");
+    }
+    if (present && !g_running && !g_userPaused &&
+        now - g_gameSeenAt >= (unsigned long long)c.autoDelaySec * 1000ULL &&
+        now - g_lastAutoStartAttempt > 15000ULL) {
+        g_lastAutoStartAttempt = now;
+        PostLog(L"自动开始监听");
+        StartWorker();
+    }
+    g_gamePresent = present;
+}
+
+// 自动检测开关变化时启停 1 秒定时器
+static void ApplyAutoTimer() {
+    bool am;
+    { std::lock_guard<std::mutex> lk(g_cfgMu); am = g_cfg.autoMode; }
+    if (am) {
+        SetTimer(g_hwnd, VTIMER_AUTO, 1000, nullptr);
+    } else {
+        KillTimer(g_hwnd, VTIMER_AUTO);
+        g_gamePresent = false;
+        UpdateVoiceStatus();
+    }
+}
+
+static void FillMicList() {
+    SendMessageW(g_vCbMic, CB_RESETCONTENT, 0, 0);
+    int idx = (int)SendMessageW(g_vCbMic, CB_ADDSTRING, 0, (LPARAM)L"系统默认设备");
+    SendMessageW(g_vCbMic, CB_SETITEMDATA, idx, -1);
+    UINT n = waveInGetNumDevs();
+    for (UINT i = 0; i < n; ++i) {
+        WAVEINCAPSW caps{};
+        if (waveInGetDevCapsW(i, &caps, sizeof(caps)) == MMSYSERR_NOERROR) {
+            int k = (int)SendMessageW(g_vCbMic, CB_ADDSTRING, 0, (LPARAM)caps.szPname);
+            SendMessageW(g_vCbMic, CB_SETITEMDATA, k, (LPARAM)i);
+        }
+    }
+}
+
+static int RunSelfTest(const std::wstring &wavPath) {
+    SetCurrentDirectoryW(g_exeDir.c_str());
+    std::wstring outPath = g_exeDir + L"\\vfa.selftest.txt";
+    FILE *of = _wfopen(outPath.c_str(), L"wb");
+    auto out = [&](const std::wstring &s) {
+        std::string u8 = WToU8(s + L"\r\n");
+        if (of) fwrite(u8.data(), 1, u8.size(), of);
+    };
+    vosk_set_log_level(-1);
+    std::string modelU8 = kModelRel;
+    VoskModel *model = vosk_model_new(modelU8.c_str());
+    if (!model) { out(L"model load failed: " + g_modelDir); if (of) fclose(of); return 2; }
+    std::vector<short> pcm;
+    std::wstring info;
+    if (!LoadWav16k(wavPath, pcm, info)) { out(L"wav load failed: " + wavPath); vosk_model_free(model); if (of) fclose(of); return 3; }
+    out(L"wav: " + wavPath + L"  " + info + L"  samples=" + std::to_wstring(pcm.size()));
+
+    Config c;
+    { std::lock_guard<std::mutex> lk(g_cfgMu); c = g_cfg; }
+    std::vector<std::wstring> kws = SplitKeywords(c.keywords);
+    out(L"keywords=" + c.keywords + L"  key=" + c.key + L"  fuzzy=" + (c.fuzzy ? L"1" : L"0"));
+
+    VoskRecognizer *rec = vosk_recognizer_new(model, 16000.0f);
+    size_t pos = 0;
+    int hit = 0;
+    std::wstring lastPartial;
+    while (pos < pcm.size()) {
+        size_t n = std::min<size_t>(1600, pcm.size() - pos);
+        int r = vosk_recognizer_accept_waveform(rec, (const char *)(pcm.data() + pos), (int)(n * 2));
+        pos += n;
+        if (r == 1) {
+            std::wstring t = ExtractJsonField(vosk_recognizer_result(rec), "text");
+            out(L"FINAL: " + t);
+            std::wstring norm = NormalizeText(t);
+            for (auto &kw : kws) {
+                if (MatchText(norm, NormalizeText(kw), c.fuzzy)) { out(L"  HIT(final) kw=" + kw); hit = 1; }
+            }
+        } else if (r == 0) {
+            std::wstring p = ExtractJsonField(vosk_recognizer_partial_result(rec), "partial");
+            if (p != lastPartial) {
+                out(L"partial: " + p);
+                lastPartial = p;
+                std::wstring norm = NormalizeText(p);
+                for (auto &kw : kws) {
+                    if (MatchText(norm, NormalizeText(kw), c.fuzzy)) { out(L"  HIT(partial) kw=" + kw); hit = 1; }
+                }
+            }
+        }
+    }
+    vosk_recognizer_free(rec);
+    vosk_model_free(model);
+    out(hit ? L"RESULT: HIT" : L"RESULT: MISS");
+    if (of) fclose(of);
+    return hit ? 0 : 1;
+}
